@@ -425,14 +425,29 @@ enum TennisBiomechanicsEngine {
             timestamps[$0] <= (tContact + effectiveR2WindowSec)
         }
         let postDetectedCount = postIndices.filter { windowFrames[$0].poseDetected && windowFrames[$0].poseConfidenceOk }.count
+        let post3DCount = postIndices.filter { windowFrames[$0].poseDetected }.count
         let postContactPoseFrac = postIndices.isEmpty ? 0.0 : Double(postDetectedCount) / Double(postIndices.count)
-        let postHasConsecutiveDropViolation = postIndices.contains { windowFrames[$0].consecutiveDropCount > 3 }
+        // v2.3：严格仅在触球后窗口内统计连续丢帧，防止触球前丢帧泄漏污染 R2 状态
+        var postCurrDrop = 0
+        var postMaxConsecutiveDrop = 0
+        for idx in postIndices {
+            if windowFrames[idx].poseDetected && windowFrames[idx].poseConfidenceOk {
+                postCurrDrop = 0
+            } else {
+                postCurrDrop += 1
+                if postCurrDrop > postMaxConsecutiveDrop {
+                    postMaxConsecutiveDrop = postCurrDrop
+                }
+            }
+        }
+        let postHasConsecutiveDropViolation = postMaxConsecutiveDrop > 3
 
         var r2WristHeightMax: Double? = nil
         var r2CrossMax: Double? = nil
         var r2FinishDistMin: Double? = nil
 
-        if let tLen = torsoLen, torsoLenValid, postContactPoseFrac >= 0.80, !postHasConsecutiveDropViolation, !postIndices.isEmpty {
+        // v2.3：只要触球后有 >=5 帧 3D 检出即导出数值供校准诊断；产品级 r2State 仍严格受 80% 与连续丢帧<=3 门控保护
+        if let tLen = torsoLen, torsoLenValid, post3DCount >= 5, !postIndices.isEmpty {
             var heightVals: [Double] = []
             var crossVals: [Double] = []
             var distVals: [Double] = []

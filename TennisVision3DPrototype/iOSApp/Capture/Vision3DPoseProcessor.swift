@@ -128,16 +128,46 @@ final class Vision3DPoseProcessor {
             }
         }
 
-        // 2D 兜底置信度门控（取核心关节点最低置信度）
+        // 2D 兜底置信度门控（v2.3：多人时按 root 2D 距离匹配对应人员，并改用中位数防止单一被遮挡远端关节点误杀整帧）
         var min2DConf: Float? = nil
-        if let obs2D = request2D.results?.first,
-           let pts2D = try? obs2D.recognizedPoints(.all) {
-            let confs = Self.core2DJoints.compactMap { jName -> Float? in
-                guard let c = pts2D[jName]?.confidence, c.isFinite else { return nil }
-                return c
-            }
-            if !confs.isEmpty {
-                min2DConf = confs.min()
+        if let obs2DResults = request2D.results, !obs2DResults.isEmpty {
+            let matchedObs2D: VNHumanBodyPoseObservation? = {
+                if obs2DResults.count == 1 || joints2D[VisionJointKey.root.rawValue] == nil {
+                    return obs2DResults.first
+                }
+                guard let root3D = joints2D[VisionJointKey.root.rawValue] else {
+                    return obs2DResults.first
+                }
+                let targetRoot = SIMD2<Float>(root3D.x, root3D.y)
+                return obs2DResults.min(by: { a, b in
+                    func hipCenter(_ obs: VNHumanBodyPoseObservation) -> SIMD2<Float>? {
+                        guard let pts = try? obs.recognizedPoints(.all) else { return nil }
+                        if let root = pts[.root], root.confidence > 0.1 {
+                            return SIMD2<Float>(Float(root.location.x), Float(root.location.y))
+                        }
+                        if let lh = pts[.leftHip], let rh = pts[.rightHip], lh.confidence > 0.1, rh.confidence > 0.1 {
+                            return SIMD2<Float>(Float(0.5 * (lh.location.x + rh.location.x)),
+                                                Float(0.5 * (lh.location.y + rh.location.y)))
+                        }
+                        return nil
+                    }
+                    let da = hipCenter(a).map { simd_distance($0, targetRoot) } ?? Float.greatestFiniteMagnitude
+                    let db = hipCenter(b).map { simd_distance($0, targetRoot) } ?? Float.greatestFiniteMagnitude
+                    return da < db
+                })
+            }()
+            if let obs2D = matchedObs2D,
+               let pts2D = try? obs2D.recognizedPoints(.all) {
+                let confs = Self.core2DJoints.compactMap { jName -> Float? in
+                    guard let c = pts2D[jName]?.confidence, c.isFinite else { return nil }
+                    return c
+                }.sorted()
+                if confs.count >= 4 {
+                    let mid = confs.count / 2
+                    min2DConf = (confs.count % 2 == 1) ? confs[mid] : 0.5 * (confs[mid - 1] + confs[mid])
+                } else if !confs.isEmpty {
+                    min2DConf = confs.min()
+                }
             }
         }
 

@@ -324,7 +324,7 @@ final class OfflineBatchProcessor: ObservableObject {
             )
 
             let payload = SessionExportPayload(
-                schemaVersion: "vision3d-offline-v2.2",
+                schemaVersion: "vision3d-offline-v2.3",
                 metadata: metadata,
                 impacts: allImpacts,
                 shots: allShots,
