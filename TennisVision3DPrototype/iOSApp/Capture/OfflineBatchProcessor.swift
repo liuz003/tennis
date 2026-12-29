@@ -167,6 +167,7 @@ final class OfflineBatchProcessor: ObservableObject {
     ) {
         guard !isRunning, !clips.isEmpty else { return }
         let itemsToRun = clips
+        let iosVersion = UIDevice.current.systemVersion
         isRunning = true
         progressFraction = 0.0
         progressText = "正在初始化 Vision 3D 离线批跑..."
@@ -304,7 +305,7 @@ final class OfflineBatchProcessor: ObservableObject {
                 sessionId: sessionId,
                 createdAtISO8601: ISO8601DateFormatter().string(from: Date()),
                 deviceModel: Self.hardwareModelIdentifier(),
-                iosVersion: await UIDevice.current.systemVersion,
+                iosVersion: iosVersion,
                 playerId: "OFFLINE_BATCH",
                 handedness: defaultHandedness.rawValue,
                 defaultStroke: defaultStroke.rawValue,
