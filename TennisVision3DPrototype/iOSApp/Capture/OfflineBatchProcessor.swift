@@ -168,6 +168,7 @@ final class OfflineBatchProcessor: ObservableObject {
         guard !isRunning, !clips.isEmpty else { return }
         let itemsToRun = clips
         let iosVersion = UIDevice.current.systemVersion
+        let deviceModel = Self.hardwareModelIdentifier()
         isRunning = true
         progressFraction = 0.0
         progressText = "正在初始化 Vision 3D 离线批跑..."
@@ -304,7 +305,7 @@ final class OfflineBatchProcessor: ObservableObject {
             let metadata = SessionMetadata(
                 sessionId: sessionId,
                 createdAtISO8601: ISO8601DateFormatter().string(from: Date()),
-                deviceModel: Self.hardwareModelIdentifier(),
+                deviceModel: deviceModel,
                 iosVersion: iosVersion,
                 playerId: "OFFLINE_BATCH",
                 handedness: defaultHandedness.rawValue,
@@ -356,7 +357,7 @@ final class OfflineBatchProcessor: ObservableObject {
         let nominalFps: Double
     }
 
-    private static func decodeAndProcessClip(url: URL, processor: Vision3DPoseProcessor) async throws -> ClipDecodeResult {
+    nonisolated private static func decodeAndProcessClip(url: URL, processor: Vision3DPoseProcessor) async throws -> ClipDecodeResult {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .video)
         guard let track = tracks.first else {
@@ -423,7 +424,7 @@ final class OfflineBatchProcessor: ObservableObject {
         return ClipDecodeResult(frames: frames, nominalFps: fallbackFps)
     }
 
-    private static func cgOrientation(from transform: CGAffineTransform) -> CGImagePropertyOrientation {
+    nonisolated private static func cgOrientation(from transform: CGAffineTransform) -> CGImagePropertyOrientation {
         let angle = atan2(transform.b, transform.a) * 180.0 / .pi
         let normalized = (Int(round(angle)) % 360 + 360) % 360
         switch normalized {
@@ -436,7 +437,7 @@ final class OfflineBatchProcessor: ObservableObject {
 
     // MARK: - CSV Manifest 解析
 
-    private static func parseManifestCSV(_ text: String) -> [String: ManifestEntry] {
+    nonisolated private static func parseManifestCSV(_ text: String) -> [String: ManifestEntry] {
         let cleaned = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         let lines = cleaned
             .components(separatedBy: .newlines)
@@ -496,7 +497,7 @@ final class OfflineBatchProcessor: ObservableObject {
         return map
     }
 
-    private static func hardwareModelIdentifier() -> String {
+    nonisolated private static func hardwareModelIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafePointer(to: &systemInfo.machine) {
