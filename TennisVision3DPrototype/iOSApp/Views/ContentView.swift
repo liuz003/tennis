@@ -1,0 +1,245 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject private var watchSync: PhoneWatchSyncManager
+    @StateObject private var camera = CameraSessionManager()
+
+    @State private var playerId: String = "P01"
+    @State private var handedness: Handedness = .right
+    @State private var stroke: StrokeType = .forehand
+    @State private var cameraAngle: CameraAngleLabel = .trueSide
+    @State private var visionStride: Int = 1
+    @State private var showShareSheet = false
+
+    var body: some View {
+        ZStack {
+            CameraPreviewView(session: camera.captureSession)
+                .ignoresSafeArea()
+
+            SkeletonOverlayView(
+                joints2D: camera.telemetry.liveJoints2D,
+                handedness: handedness,
+                personSwitchWarning: camera.telemetry.personSwitchWarning
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 10) {
+                telemetryHUD
+                Spacer()
+                controlDock
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .onAppear {
+            syncConfigToCamera()
+            camera.configureAndStart()
+            watchSync.onWatchImpactReceived = { watchEpoch, peakG in
+                camera.markImpact(
+                    source: "watch_imu",
+                    peakG: peakG,
+                    watchEventEpochSec: watchEpoch,
+                    watchOffsetSec: watchSync.clockOffsetSec,
+                    watchRttSec: watchSync.lastClockSyncRttSec
+                )
+            }
+        }
+        .onDisappear {
+            camera.stopSession()
+        }
+        .onChange(of: handedness) { _, _ in syncConfigToCamera() }
+        .onChange(of: stroke) { _, _ in syncConfigToCamera() }
+        .onChange(of: cameraAngle) { _, _ in syncConfigToCamera() }
+        .onChange(of: visionStride) { _, _ in syncConfigToCamera() }
+        .sheet(isPresented: $showShareSheet) {
+            ShareSheet(items: camera.lastExportURLs)
+        }
+    }
+
+    private func syncConfigToCamera() {
+        camera.playerId = playerId
+        camera.handedness = handedness
+        camera.currentStroke = stroke
+        camera.cameraAngle = cameraAngle
+        camera.visionStride = visionStride
+    }
+
+    // MARK: - 顶部实时遥测 HUD
+    private var telemetryHUD: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(
+                    camera.telemetry.poseDetected ? "Vision 3D 已锁定" : "未检出骨架",
+                    systemImage: camera.telemetry.poseDetected ? "figure.tennis" : "exclamationmark.triangle"
+                )
+                .font(.caption.bold())
+                .foregroundStyle(camera.telemetry.poseDetected ? .green : .orange)
+
+                Spacer()
+
+                Text(String(format: "Cam %.0ffps | 3D %.0ffps (%.1fms)",
+                            camera.telemetry.cameraFps,
+                            camera.telemetry.visionFps,
+                            camera.telemetry.lastInferenceMs))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white)
+            }
+
+            HStack(spacing: 12) {
+                metricPill(title: "检出率", value: String(format: "%.1f%%", camera.telemetry.detectionRate * 100))
+                metricPill(title: "屈膝深", value: fmtDeg(camera.telemetry.liveKneeFlexDepthDeg))
+                metricPill(title: "主肘角", value: fmtDeg(camera.telemetry.liveDomElbowDeg))
+                metricPill(title: "Sep", value: fmtDeg(camera.telemetry.liveSepDeg))
+                metricPill(title: "身高源", value: camera.telemetry.heightEstimationLabel)
+            }
+
+            if camera.telemetry.personSwitchWarning {
+                Text("⚠️ 疑似多人同框导致骨架跳变，请确认画面仅目标球员")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(10)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func metricPill(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 10)).foregroundStyle(.gray)
+            Text(value).font(.caption.bold().monospacedDigit()).foregroundStyle(.white)
+        }
+    }
+
+    private func fmtDeg(_ v: Double?) -> String {
+        guard let v else { return "--" }
+        return String(format: "%.1f°", v)
+    }
+
+    // MARK: - 底部采集与验证控制区
+    private var controlDock: some View {
+        VStack(spacing: 10) {
+            Text(camera.statusMessage)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(2)
+
+            // 参数行：拍型 / 左右手 / 机位 / Vision 抽帧
+            HStack(spacing: 8) {
+                Picker("拍型", selection: $stroke) {
+                    ForEach(StrokeType.allCases) { s in
+                        Text(s.displayName).tag(s)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(.yellow)
+
+                Picker("主手", selection: $handedness) {
+                    ForEach(Handedness.allCases) { h in
+                        Text(h.displayName).tag(h)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(.cyan)
+
+                Picker("机位", selection: $cameraAngle) {
+                    ForEach(CameraAngleLabel.allCases) { a in
+                        Text(a.shortLabel).tag(a)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(.white)
+
+                Button(visionStride == 1 ? "3D:60" : "3D:30") {
+                    visionStride = (visionStride == 1) ? 2 : 1
+                }
+                .font(.caption.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.white.opacity(0.18), in: Capsule())
+            }
+            .disabled(camera.isRecording)
+
+            // 操作行：Watch 校时 / 录制开关 / 手动触球打点 / 导出
+            HStack(spacing: 14) {
+                Button {
+                    watchSync.syncClockWithWatch()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: watchSync.isWatchReachable ? "applewatch.radiowaves.left.and.right" : "applewatch.slash")
+                        Text(watchSync.clockOffsetSec != nil ? "已校时" : "表同步")
+                            .font(.system(size: 10))
+                    }
+                    .foregroundStyle(watchSync.isWatchReachable ? .green : .gray)
+                }
+
+                Spacer()
+
+                Button {
+                    if camera.isRecording {
+                        camera.stopRecordingAndExport(watchClockOffsetSec: watchSync.clockOffsetSec)
+                    } else {
+                        camera.startRecording()
+                    }
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(.white, lineWidth: 4)
+                            .frame(width: 66, height: 66)
+                        if camera.isRecording {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(.red)
+                                .frame(width: 26, height: 26)
+                        } else {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 54, height: 54)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                if camera.isRecording {
+                    Button {
+                        camera.markImpact(source: "manual_tap")
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text("+1 拍")
+                                .font(.caption.bold())
+                            Text("\(camera.shotCount)/20")
+                                .font(.caption2.monospacedDigit())
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.yellow, in: Capsule())
+                        .foregroundStyle(.black)
+                    }
+                } else {
+                    Button {
+                        showShareSheet = true
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text("导出")
+                                .font(.system(size: 10))
+                        }
+                        .foregroundStyle(camera.lastExportURLs.isEmpty ? .gray : .white)
+                    }
+                    .disabled(camera.lastExportURLs.isEmpty)
+                }
+            }
+        }
+        .padding(12)
+        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

@@ -1,0 +1,42 @@
+name: TennisVision3D
+options:
+  bundleIdPrefix: com.tenniscoach
+  deploymentTarget:
+    iOS: "17.0"
+
+targets:
+  TennisVision3D:
+    type: application
+    platform: iOS
+    sources:
+      - path: TennisVision3DPrototype/iOSApp
+    info:
+      path: TennisVision3DPrototype/Info.plist
+      properties:
+        CFBundleDisplayName: TennisVision3D
+        CFBundleShortVersionString: "2.2"
+        CFBundleVersion: "22"
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: "需要使用后置摄像头录制 60fps 网球挥拍视频并运行 Vision 3D 骨架提取（所有处理均在端上完成，不上传原视频）。"
+        UIRequiredDeviceCapabilities:
+          - arm64
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tenniscoach.vision3d
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: NO
+        MARKETING_VERSION: "2.2"
+        CURRENT_PROJECT_VERSION: "22"
