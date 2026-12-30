@@ -9,13 +9,13 @@ struct TennisVision3DApp: App {
     var body: some Scene {
         WindowGroup {
             TabView(selection: $selectedTab) {
-                PracticeCoachView()
+                PracticeCoachView(isActiveTab: selectedTab == 0)
                     .tabItem {
                         Label("练习教练", systemImage: "figure.tennis")
                     }
                     .tag(0)
 
-                ContentView()
+                ContentView(isActiveTab: selectedTab == 1)
                     .tabItem {
                         Label("实时采集", systemImage: "video.circle")
                     }

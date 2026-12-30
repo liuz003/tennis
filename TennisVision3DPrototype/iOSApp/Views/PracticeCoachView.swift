@@ -1,17 +1,23 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
-/// v2.4 动作练习教练 Tab：
-/// 支持在家空挥或球场实战，自动识拍 + 绿框站位引导 + 实时中文语音纠错 + 每组统计总结。
+/// v2.5 动作练习教练 Tab：
+/// - 单预览层独占 + 8-bit SDR 格式，修复黑屏
+/// - 7 大网球技术分类（正手/双反/单反/发球/截击/切削/高压）
+/// - 3 秒准备倒计时 + 站位绿框 + 触球窗 80 分位肘角 + 抗走动误触
+/// - 神经语音优选 + 提示音 + 声音设置弹窗（试听/选音色/仅提示音）
 struct PracticeCoachView: View {
     @EnvironmentObject private var camera: CameraSessionManager
     @StateObject private var coach = PracticeCoachEngine()
+    let isActiveTab: Bool
 
     @State private var showHistorySheet = false
+    @State private var showVoiceSheet = false
 
     var body: some View {
         ZStack {
-            CameraPreviewView(session: camera.captureSession)
+            CameraPreviewView(session: camera.captureSession, isActive: isActiveTab)
                 .ignoresSafeArea()
 
             SkeletonOverlayView(
@@ -22,6 +28,20 @@ struct PracticeCoachView: View {
                 mirrorHorizontal: camera.cameraPosition == .front
             )
             .ignoresSafeArea()
+
+            if camera.cameraAuthDenied {
+                permissionDeniedCard
+            }
+
+            if coach.countdownRemaining > 0 {
+                Text("\(coach.countdownRemaining)")
+                    .font(.system(size: 112, weight: .black, design: .rounded))
+                    .foregroundStyle(.yellow)
+                    .shadow(color: .black.opacity(0.75), radius: 14)
+                    .padding(32)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .allowsHitTesting(false)
+            }
 
             VStack(spacing: 10) {
                 topHUD
@@ -38,7 +58,7 @@ struct PracticeCoachView: View {
         }
         .onAppear {
             camera.handedness = coach.handedness
-            camera.currentStroke = coach.stroke
+            camera.currentStroke = coach.technique.strokeType
             camera.onLivePoseFrame = { rec in
                 Task { @MainActor in
                     coach.ingestLiveFrame(rec)
@@ -52,23 +72,54 @@ struct PracticeCoachView: View {
         .onChange(of: coach.handedness) { _, newValue in
             camera.handedness = newValue
         }
-        .onChange(of: coach.stroke) { _, newValue in
-            camera.currentStroke = newValue
+        .onChange(of: coach.technique) { _, newValue in
+            camera.currentStroke = newValue.strokeType
         }
         .sheet(isPresented: $showHistorySheet) {
             historySheet
+        }
+        .sheet(isPresented: $showVoiceSheet) {
+            voiceSettingsSheet
         }
         .sheet(isPresented: $coach.showSetCompleteSheet) {
             setCompleteSheet
         }
     }
 
-    // MARK: - 顶部 HUD（站位引导 + 计数 + 速度条）
+    // MARK: - 相机权限引导卡片
+
+    private var permissionDeniedCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "camera.slash.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.orange)
+            Text("未获得相机权限")
+                .font(.headline.bold())
+            Text("请在系统设置中允许访问相机，以便显示实时画面并识别挥拍动作。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("去系统设置开启相机") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .font(.subheadline.bold())
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(.green, in: Capsule())
+            .foregroundStyle(.black)
+        }
+        .padding(24)
+        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 18))
+        .padding(24)
+    }
+
+    // MARK: - 顶部 HUD
 
     private var topHUD: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                // 站位提示胶囊
                 HStack(spacing: 5) {
                     Image(systemName: framingIcon)
                         .foregroundStyle(framingColor)
@@ -82,7 +133,6 @@ struct PracticeCoachView: View {
 
                 Spacer()
 
-                // 前后置切换
                 Button {
                     camera.switchCamera()
                 } label: {
@@ -94,18 +144,16 @@ struct PracticeCoachView: View {
                 }
                 .disabled(camera.isRecording)
 
-                // 语音开关
                 Button {
-                    coach.voiceEnabled.toggle()
+                    showVoiceSheet = true
                 } label: {
-                    Image(systemName: coach.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    Image(systemName: audioModeIcon)
                         .font(.subheadline.bold())
-                        .foregroundStyle(coach.voiceEnabled ? .green : .gray)
+                        .foregroundStyle(audioModeColor)
                         .padding(8)
                         .background(.white.opacity(0.16), in: Circle())
                 }
 
-                // 历史列表
                 Button {
                     showHistorySheet = true
                 } label: {
@@ -128,18 +176,19 @@ struct PracticeCoachView: View {
                 Text(coach.stateLabel)
                     .font(.caption2.bold())
                     .foregroundStyle(coach.isActive ? .green : .white.opacity(0.75))
+                    .lineLimit(1)
             }
 
-            // 实时主腕 3D 速度条（含触发门槛竖线）
             GeometryReader { geo in
                 let maxScale = 8.0
+                let th = coach.effectiveSpeedThreshold
                 let frac = min(1.0, max(0.0, coach.liveWristSpeedMps / maxScale))
-                let thFrac = min(1.0, max(0.0, coach.sensitivity.speedThresholdMps / maxScale))
+                let thFrac = min(1.0, max(0.0, th / maxScale))
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(.white.opacity(0.16))
                     Capsule()
-                        .fill(coach.liveWristSpeedMps >= coach.sensitivity.speedThresholdMps ? Color.yellow : Color.cyan)
+                        .fill(coach.liveWristSpeedMps >= th ? Color.yellow : Color.cyan)
                         .frame(width: geo.size.width * frac)
                     Rectangle()
                         .fill(.white.opacity(0.9))
@@ -157,6 +206,22 @@ struct PracticeCoachView: View {
         }
         .padding(10)
         .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var audioModeIcon: String {
+        switch coach.audioMode {
+        case .voiceAndTone: return "speaker.wave.2.fill"
+        case .toneOnly: return "bell.fill"
+        case .muted: return "speaker.slash.fill"
+        }
+    }
+
+    private var audioModeColor: Color {
+        switch coach.audioMode {
+        case .voiceAndTone: return .green
+        case .toneOnly: return .yellow
+        case .muted: return .gray
+        }
     }
 
     private var framingIcon: String {
@@ -190,7 +255,7 @@ struct PracticeCoachView: View {
         }
     }
 
-    // MARK: - 挥拍反馈浮条
+    // MARK: - 挥拍反馈浮条（含逐项 ✓/✗ 标签）
 
     private func feedbackBanner(_ fb: PracticeRepRecord) -> some View {
         let accent: Color = {
@@ -202,7 +267,7 @@ struct PracticeCoachView: View {
         }()
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("#\(fb.repIndex) \(fb.headline)")
+                Text("#\(fb.repIndex) [\(fb.technique.title)] \(fb.headline)")
                     .font(.headline.bold())
                     .foregroundStyle(accent)
                 Spacer()
@@ -217,60 +282,89 @@ struct PracticeCoachView: View {
                     .foregroundStyle(.white)
             }
 
-            HStack(spacing: 14) {
-                miniMetric(title: "屈膝", value: fb.kneeFlexDepthDeg.map { String(format: "%.0f°", $0) } ?? "--")
-                miniMetric(title: "肘角", value: fb.elbowAtContactDeg.map { String(format: "%.0f°", $0) } ?? "--")
-                miniMetric(title: "随挥高", value: fb.r2WristHeight.map { String(format: "%.2f", $0) } ?? "--")
-                miniMetric(title: "收拍距", value: fb.r2FinishDist.map { String(format: "%.2f", $0) } ?? "--")
+            HStack(spacing: 8) {
+                ForEach(fb.metricTags) { tag in
+                    let tagColor: Color = {
+                        guard let passed = tag.passed else { return .gray }
+                        return passed ? .green : .orange
+                    }()
+                    let icon = tag.passed == true ? "✓" : (tag.passed == false ? "✗" : "·")
+                    Text("\(tag.label) \(tag.value) \(icon)")
+                        .font(.caption2.bold().monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(tagColor.opacity(0.22), in: Capsule())
+                        .foregroundStyle(tagColor)
+                }
             }
         }
         .padding(12)
-        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 14))
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
                 .stroke(accent.opacity(0.75), lineWidth: 1.5)
         )
     }
 
-    private func miniMetric(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.system(size: 10)).foregroundStyle(.gray)
-            Text(value).font(.caption.bold().monospacedDigit()).foregroundStyle(.white)
-        }
-    }
-
-    // MARK: - 底部控制栏
+    // MARK: - 底部控制栏（7 大技术分类）
 
     private var controlDock: some View {
-        VStack(spacing: 10) {
-            // 4 个训练专项快捷切换
+        VStack(spacing: 8) {
+            // 第一行：7 大网球技术
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(PracticeDrillMode.allCases) { mode in
+                HStack(spacing: 7) {
+                    ForEach(PracticeTechnique.allCases) { tech in
                         Button {
-                            coach.drillMode = mode
+                            coach.technique = tech
                         } label: {
-                            Text(mode.title)
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(coach.drillMode == mode ? Color.green : Color.white.opacity(0.14), in: Capsule())
-                                .foregroundStyle(coach.drillMode == mode ? .black : .white)
+                            HStack(spacing: 4) {
+                                Image(systemName: tech.icon)
+                                    .font(.caption2)
+                                Text(tech.title)
+                                    .font(.caption.bold())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                coach.technique == tech
+                                    ? Color(red: 0.78, green: 0.96, blue: 0.22)
+                                    : Color.white.opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(coach.technique == tech ? .black : .white)
                         }
                     }
                 }
             }
 
-            // 参数菜单行
-            HStack(spacing: 10) {
-                Picker("拍型", selection: $coach.stroke) {
-                    ForEach(StrokeType.allCases) { s in
-                        Text(s.displayName).tag(s)
+            // 第二行：正反手子专项 OR 当前技术要点清单
+            if coach.technique.supportsSubDrills {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(PracticeDrillMode.allCases) { mode in
+                            Button {
+                                coach.drillMode = mode
+                            } label: {
+                                Text(mode.title)
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(coach.drillMode == mode ? Color.green : Color.white.opacity(0.10), in: Capsule())
+                                    .foregroundStyle(coach.drillMode == mode ? .black : .white.opacity(0.9))
+                            }
+                        }
                     }
                 }
-                .pickerStyle(.menu)
-                .tint(.yellow)
+            } else {
+                Text("评估要点：\(coach.technique.checklistHint)")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+            }
 
+            // 第三行：精简参数
+            HStack(spacing: 12) {
                 Picker("主手", selection: $coach.handedness) {
                     ForEach(Handedness.allCases) { h in
                         Text(h.displayName).tag(h)
@@ -297,7 +391,7 @@ struct PracticeCoachView: View {
             }
             .font(.caption)
 
-            // 主按钮行
+            // 第四行：主按钮
             HStack(spacing: 12) {
                 Button {
                     if coach.isActive {
@@ -308,7 +402,7 @@ struct PracticeCoachView: View {
                 } label: {
                     HStack {
                         Image(systemName: coach.isActive ? "pause.fill" : "play.fill")
-                        Text(coach.isActive ? "暂停练习" : "开始练习")
+                        Text(coach.isActive ? "暂停练习" : "开始\(coach.technique.title)练习")
                             .fontWeight(.bold)
                     }
                     .frame(maxWidth: .infinity)
@@ -329,7 +423,75 @@ struct PracticeCoachView: View {
             }
         }
         .padding(12)
-        .background(.black.opacity(0.70), in: RoundedRectangle(cornerRadius: 16))
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - 声音与音色设置 Sheet
+
+    private var voiceSettingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section("反馈模式") {
+                    Picker("模式", selection: $coach.audioMode) {
+                        ForEach(CoachAudioMode.allCases) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("中文语音音色（已自动按质量排序）") {
+                    if coach.availableVoices.isEmpty {
+                        Text("未检测到额外中文音色，将使用系统默认中文。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(coach.availableVoices) { v in
+                            Button {
+                                coach.selectedVoiceId = v.id
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(v.name)
+                                            .foregroundStyle(.primary)
+                                        Text("\(v.language) · \(v.qualityLabel)")
+                                            .font(.caption2)
+                                            .foregroundStyle(v.isHighQuality ? .green : .secondary)
+                                    }
+                                    Spacer()
+                                    if coach.selectedVoiceId == v.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        coach.auditionCurrentVoice()
+                    } label: {
+                        Label("试听当前音色", systemImage: "play.circle.fill")
+                            .fontWeight(.semibold)
+                    }
+                }
+
+                if !coach.isUsingHighQualityVoice {
+                    Section("让声音更自然（免费）") {
+                        Text("当前系统仅安装了标准离线音色。在 iPhone「设置 → 辅助功能 → 朗读内容 → 声音 → 中文」下载免费的「增强版 / 高质量」语音后，播报会更接近真人；也可以切到「仅提示音」模式。")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    }
+                }
+            }
+            .navigationTitle("声音与教练音色")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showVoiceSheet = false }
+                }
+            }
+        }
     }
 
     // MARK: - 历史记录 Sheet
@@ -338,14 +500,14 @@ struct PracticeCoachView: View {
         NavigationStack {
             List {
                 if coach.reps.isEmpty {
-                    Text("本组还没有识别到挥拍，站进绿框挥拍即可自动记录。")
+                    Text("本组还没有识别到挥拍，站进绿框点击开始即可。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(coach.reps.reversed()) { rep in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text("#\(rep.repIndex) \(rep.headline)")
+                                Text("#\(rep.repIndex) [\(rep.technique.title)] \(rep.headline)")
                                     .font(.subheadline.bold())
                                     .foregroundStyle(rep.verdict == .good ? .green : (rep.verdict == .needsFix ? .orange : .gray))
                                 Spacer()
@@ -359,10 +521,7 @@ struct PracticeCoachView: View {
                                 Text(rep.coachingCue)
                                     .font(.caption)
                             }
-                            let kn = rep.kneeFlexDepthDeg.map { String(format: "%.0f°", $0) } ?? "--"
-                            let el = rep.elbowAtContactDeg.map { String(format: "%.0f°", $0) } ?? "--"
-                            let wh = rep.r2WristHeight.map { String(format: "%.2f", $0) } ?? "--"
-                            Text(String(format: "屈膝 %@ · 肘角 %@ · 随挥高 %@ · 峰速 %.1f m/s", kn, el, wh, rep.peakWristSpeedMps))
+                            Text(rep.metricTags.map { "\($0.label) \($0.value)" }.joined(separator: " · ") + String(format: " · 峰速 %.1f m/s", rep.peakWristSpeedMps))
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                         }
@@ -388,7 +547,7 @@ struct PracticeCoachView: View {
                     .font(.system(size: 48))
                     .foregroundStyle(.yellow)
 
-                Text("本组练习完成！")
+                Text("本组\(coach.technique.title)练习完成！")
                     .font(.title2.bold())
 
                 Text("达标率 \(coach.passRatePercent)%（\(coach.goodCount)/\(coach.validRepCount)）")

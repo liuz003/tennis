@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Combine
 import UIKit
 
@@ -10,6 +11,7 @@ final class CameraSessionManager: NSObject, ObservableObject {
     // MARK: - Published UI State
     @Published var isSessionRunning = false
     @Published var isRecording = false
+    @Published var cameraAuthDenied = false
     @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var telemetry = LiveTelemetrySnapshot()
     @Published var shotCount = 0
@@ -53,12 +55,58 @@ final class CameraSessionManager: NSObject, ObservableObject {
     private var liveDetectedCount: Int = 0
     private var liveAttemptedCount: Int = 0
     private var targetFps: Int = 60
+    private var runtimeErrorObserver: NSObjectProtocol?
+
+    override init() {
+        super.init()
+        runtimeErrorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: captureSession,
+            queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            self?.statusMessage = "相机运行时错误：\(err?.localizedDescription ?? "未知错误")"
+        }
+    }
+
+    deinit {
+        if let observer = runtimeErrorObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     // MARK: - Setup
 
     func configureAndStart() {
-        sessionQueue.async { [weak self] in
-            self?.setupSession()
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized:
+            DispatchQueue.main.async { self.cameraAuthDenied = false }
+            sessionQueue.async { [weak self] in
+                self?.setupSession()
+            }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    self.cameraAuthDenied = !granted
+                    if !granted {
+                        self.statusMessage = "未获得相机权限，请在系统设置中开启"
+                    }
+                }
+                if granted {
+                    self.sessionQueue.async { [weak self] in
+                        self?.setupSession()
+                    }
+                }
+            }
+        case .denied, .restricted:
+            DispatchQueue.main.async {
+                self.cameraAuthDenied = true
+                self.statusMessage = "未获得相机权限，请在系统设置中开启"
+            }
+        @unknown default:
+            break
         }
     }
 
@@ -123,19 +171,16 @@ final class CameraSessionManager: NSObject, ObservableObject {
         }
 
         captureSession.beginConfiguration()
-        captureSession.sessionPreset = .inputPriority
+        captureSession.sessionPreset = .high
 
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: cameraPosition),
               let input = try? AVCaptureDeviceInput(device: device),
               captureSession.canAddInput(input) else {
             captureSession.commitConfiguration()
-            DispatchQueue.main.async { self.statusMessage = "无法访问后置摄像头，请检查权限" }
+            DispatchQueue.main.async { self.statusMessage = "无法访问摄像头，请检查权限" }
             return
         }
         captureSession.addInput(input)
-
-        // 优先锁定 1080p 60fps 格式，确保与 MediaPipe 离线管线高帧率对齐
-        configureHighest60FPSFormat(for: device)
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
@@ -150,16 +195,23 @@ final class CameraSessionManager: NSObject, ObservableObject {
         captureSession.addOutput(videoOutput)
 
         // 统一竖屏正向输出，确保 .mov 原视频与 Vision 3D 坐标方向 100% 一致
-        if let conn = videoOutput.connection(with: .video), conn.isVideoRotationAngleSupported(90) {
-            conn.videoRotationAngle = 90
+        if let conn = videoOutput.connection(with: .video) {
+            if conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+            if conn.isVideoMirroringSupported {
+                conn.isVideoMirrored = false
+            }
         }
 
         captureSession.commitConfiguration()
+        // 仅在提交后锁定 8-bit SDR 1080p60（避免选中 10-bit HDR / Apple Log 格式导致预览黑屏）
+        configureHighest60FPSFormat(for: device)
         captureSession.startRunning()
 
         DispatchQueue.main.async {
-            self.isSessionRunning = true
-            self.statusMessage = "相机运行中 (\(self.targetFps)fps)，点击开始录制进行 20 拍验证"
+            self.isSessionRunning = self.captureSession.isRunning
+            self.statusMessage = "相机运行中 (\(self.targetFps)fps)，站进绿框即可开始"
         }
     }
 
@@ -168,10 +220,16 @@ final class CameraSessionManager: NSObject, ObservableObject {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
 
+            device.automaticallyAdjustsVideoHDREnabled = false
+
             var bestFormat: AVCaptureDevice.Format?
             var bestFrameRateRange: AVFrameRateRange?
 
             for format in device.formats {
+                let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+                // 仅选 8-bit SDR 格式 (420f / 420v)，跳过 10-bit HDR / Apple Log / Depth 格式
+                guard subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                      subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { continue }
                 let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
                 guard dims.width == 1920 && dims.height == 1080 else { continue }
                 for range in format.videoSupportedFrameRateRanges where range.maxFrameRate >= 60 {
@@ -187,8 +245,14 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 let duration = CMTime(value: 1, timescale: 60)
                 device.activeVideoMinFrameDuration = duration
                 device.activeVideoMaxFrameDuration = duration
+                if device.activeFormat.isVideoHDRSupported {
+                    device.isVideoHDREnabled = false
+                }
                 targetFps = 60
             } else {
+                if device.activeFormat.isVideoHDRSupported {
+                    device.isVideoHDREnabled = false
+                }
                 targetFps = 30
             }
         } catch {

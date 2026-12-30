@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var watchSync: PhoneWatchSyncManager
     @EnvironmentObject private var camera: CameraSessionManager
+    let isActiveTab: Bool
 
     @State private var playerId: String = "P01"
     @State private var handedness: Handedness = .right
@@ -13,7 +14,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            CameraPreviewView(session: camera.captureSession)
+            CameraPreviewView(session: camera.captureSession, isActive: isActiveTab)
                 .ignoresSafeArea()
 
             SkeletonOverlayView(
@@ -117,6 +118,11 @@ struct ContentView: View {
                 Text("⚠️ 疑似多人同框导致骨架跳变，请确认画面仅目标球员")
                     .font(.caption2.bold())
                     .foregroundStyle(.red)
+            }
+            if camera.cameraAuthDenied {
+                Text("⚠️ 未获得相机权限，请在系统设置中开启")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.orange)
             }
         }
         .padding(10)
