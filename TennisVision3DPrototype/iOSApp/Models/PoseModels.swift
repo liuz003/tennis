@@ -228,6 +228,23 @@ struct SessionExportPayload: Codable {
     let frames: [FramePoseRecord]
 }
 
+/// v2.4 实时站位构图引导状态（基于 v2.3 实测 >=38% 检出断崖经验）
+enum FramingStatus: String {
+    case noPerson
+    case tooFar
+    case optimal
+    case tooClose
+
+    var shortHint: String {
+        switch self {
+        case .noPerson: return "未检出全身"
+        case .tooFar: return "太远 (<38%)，请走近"
+        case .optimal: return "站位完美"
+        case .tooClose: return "太近 (>78%)，请后退"
+        }
+    }
+}
+
 /// 实时 HUD 显示的轻量快照
 struct LiveTelemetrySnapshot {
     var cameraFps: Double = 0
@@ -238,6 +255,8 @@ struct LiveTelemetrySnapshot {
     var heightEstimationLabel: String = "--"
     var bodyHeightMeters: Float? = nil
     var personSwitchWarning: Bool = false
+    var liveBodyHeightFraction: Double? = nil
+    var framingStatus: FramingStatus = .noPerson
 
     // 实时单帧角度（仅作调试观测）
     var liveKneeFlexDepthDeg: Double? = nil

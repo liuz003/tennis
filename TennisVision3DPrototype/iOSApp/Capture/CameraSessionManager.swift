@@ -10,10 +10,14 @@ final class CameraSessionManager: NSObject, ObservableObject {
     // MARK: - Published UI State
     @Published var isSessionRunning = false
     @Published var isRecording = false
+    @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var telemetry = LiveTelemetrySnapshot()
     @Published var shotCount = 0
     @Published var lastExportURLs: [URL] = []
     @Published var statusMessage: String = "就绪：请将手机架于侧面或底线后 3–4m、高约 1.5m"
+
+    /// 供「练习教练」Tab 消费实时逐帧 Vision 3D 结果
+    var onLivePoseFrame: ((FramePoseRecord) -> Void)?
 
     // MARK: - User Session Config
     var playerId: String = "P01"
@@ -64,6 +68,43 @@ final class CameraSessionManager: NSObject, ObservableObject {
             if self.captureSession.isRunning {
                 self.captureSession.stopRunning()
                 DispatchQueue.main.async { self.isSessionRunning = false }
+            }
+        }
+    }
+
+    func switchCamera() {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isRecording else { return }
+            let nextPosition: AVCaptureDevice.Position = (self.cameraPosition == .back) ? .front : .back
+            guard let newDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: nextPosition),
+                  let newInput = try? AVCaptureDeviceInput(device: newDevice) else {
+                return
+            }
+
+            self.captureSession.beginConfiguration()
+            for existing in self.captureSession.inputs {
+                self.captureSession.removeInput(existing)
+            }
+            if self.captureSession.canAddInput(newInput) {
+                self.captureSession.addInput(newInput)
+            }
+            self.configureHighest60FPSFormat(for: newDevice)
+            if let conn = self.videoOutput.connection(with: .video) {
+                if conn.isVideoRotationAngleSupported(90) {
+                    conn.videoRotationAngle = 90
+                }
+                if conn.isVideoMirroringSupported {
+                    conn.isVideoMirrored = false
+                }
+            }
+            self.captureSession.commitConfiguration()
+            self.poseProcessor.resetTrackingLock()
+
+            DispatchQueue.main.async {
+                self.cameraPosition = nextPosition
+                self.statusMessage = (nextPosition == .front)
+                    ? "已切换至前置摄像头（室内自练）"
+                    : "已切换至后置摄像头（球场采集）"
             }
         }
     }
@@ -385,6 +426,18 @@ final class CameraSessionManager: NSObject, ObservableObject {
         return bestRecord ?? frames[frames.count / 2]
     }
 
+    private static func estimateBodyHeightFraction(joints2D: [String: Point2D]?) -> Double? {
+        guard let j = joints2D else { return nil }
+        let keys: [VisionJointKey] = [
+            .topHead, .centerHead, .leftShoulder, .rightShoulder,
+            .leftHip, .rightHip, .leftKnee, .rightKnee, .leftAnkle, .rightAnkle
+        ]
+        let ys = keys.compactMap { j[$0.rawValue]?.y }.filter { $0.isFinite }
+        guard ys.count >= 4, let minY = ys.min(), let maxY = ys.max() else { return nil }
+        let span = Double(maxY - minY)
+        return (span >= 0.05 && span <= 1.2) ? span : nil
+    }
+
     private static func hardwareModelIdentifier() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
@@ -472,6 +525,16 @@ extension CameraSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             let detRate = Double(self.liveDetectedCount) / Double(max(1, self.liveAttemptedCount))
             self.stateLock.unlock()
 
+            self.onLivePoseFrame?(record)
+
+            let bodyHeightFrac = Self.estimateBodyHeightFraction(joints2D: record.joints2D)
+            let framingStatus: FramingStatus = {
+                guard let f = bodyHeightFrac else { return .noPerson }
+                if f < 0.38 { return .tooFar }
+                if f > 0.78 { return .tooClose }
+                return .optimal
+            }()
+
             let instant = record.joints3D.map {
                 TennisBiomechanicsEngine.computeInstantAngles(joints: $0, handedness: handednessSnapshot)
             }
@@ -486,6 +549,8 @@ extension CameraSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                     heightEstimationLabel: record.heightEstimation ?? "--",
                     bodyHeightMeters: record.bodyHeightMeters,
                     personSwitchWarning: record.personSwitchSuspected,
+                    liveBodyHeightFraction: bodyHeightFrac,
+                    framingStatus: framingStatus,
                     liveKneeFlexDepthDeg: instant?.kneeFlexDepthMeanDeg,
                     liveDomElbowDeg: instant?.domElbowDeg,
                     liveSepDeg: instant?.sepDeg,

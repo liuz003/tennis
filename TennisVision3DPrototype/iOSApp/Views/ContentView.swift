@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var watchSync: PhoneWatchSyncManager
-    @StateObject private var camera = CameraSessionManager()
+    @EnvironmentObject private var camera: CameraSessionManager
 
     @State private var playerId: String = "P01"
     @State private var handedness: Handedness = .right
@@ -19,7 +19,9 @@ struct ContentView: View {
             SkeletonOverlayView(
                 joints2D: camera.telemetry.liveJoints2D,
                 handedness: handedness,
-                personSwitchWarning: camera.telemetry.personSwitchWarning
+                personSwitchWarning: camera.telemetry.personSwitchWarning,
+                framingStatus: camera.telemetry.framingStatus,
+                mirrorHorizontal: camera.cameraPosition == .front
             )
             .ignoresSafeArea()
 
@@ -33,7 +35,6 @@ struct ContentView: View {
         }
         .onAppear {
             syncConfigToCamera()
-            camera.configureAndStart()
             watchSync.onWatchImpactReceived = { watchEpoch, peakG in
                 camera.markImpact(
                     source: "watch_imu",
@@ -43,9 +44,6 @@ struct ContentView: View {
                     watchRttSec: watchSync.lastClockSyncRttSec
                 )
             }
-        }
-        .onDisappear {
-            camera.stopSession()
         }
         .onChange(of: handedness) { _, _ in syncConfigToCamera() }
         .onChange(of: stroke) { _, _ in syncConfigToCamera() }
@@ -83,6 +81,28 @@ struct ContentView: View {
                             camera.telemetry.lastInferenceMs))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.white)
+
+                Button {
+                    camera.switchCamera()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(.white.opacity(0.16), in: Circle())
+                }
+                .disabled(camera.isRecording)
+            }
+
+            HStack(spacing: 6) {
+                Text(camera.telemetry.framingStatus.shortHint)
+                    .font(.caption2.bold())
+                    .foregroundStyle(camera.telemetry.framingStatus == .optimal ? .green : .yellow)
+                if let frac = camera.telemetry.liveBodyHeightFraction {
+                    Text(String(format: "(人像 %d%%)", Int(round(frac * 100))))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                }
             }
 
             HStack(spacing: 12) {

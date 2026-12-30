@@ -5,6 +5,8 @@ struct SkeletonOverlayView: View {
     let joints2D: [String: Point2D]
     let handedness: Handedness
     let personSwitchWarning: Bool
+    var framingStatus: FramingStatus = .noPerson
+    var mirrorHorizontal: Bool = false
 
     private let bones: [(VisionJointKey, VisionJointKey)] = [
         (.topHead, .centerHead), (.centerHead, .centerShoulder),
@@ -24,16 +26,25 @@ struct SkeletonOverlayView: View {
                 width: size.width * 0.72,
                 height: size.height * 0.74
             )
+            let borderColor: Color = {
+                if personSwitchWarning { return .red.opacity(0.85) }
+                switch framingStatus {
+                case .optimal: return .green.opacity(0.85)
+                case .tooFar, .tooClose: return .yellow.opacity(0.80)
+                case .noPerson: return .white.opacity(0.28)
+                }
+            }()
             context.stroke(
                 Path(roundedRect: guideRect, cornerRadius: 16),
-                with: .color(personSwitchWarning ? .red.opacity(0.85) : .white.opacity(0.28)),
-                style: StrokeStyle(lineWidth: personSwitchWarning ? 3 : 1.5, dash: [8, 6])
+                with: .color(borderColor),
+                style: StrokeStyle(lineWidth: (personSwitchWarning || framingStatus == .optimal) ? 3 : 1.5, dash: [8, 6])
             )
 
             guard !joints2D.isEmpty else { return }
 
             func toScreen(_ pt: Point2D) -> CGPoint {
-                CGPoint(x: CGFloat(pt.x) * size.width, y: CGFloat(1.0 - pt.y) * size.height)
+                let nx = mirrorHorizontal ? (1.0 - pt.x) : pt.x
+                return CGPoint(x: CGFloat(nx) * size.width, y: CGFloat(1.0 - pt.y) * size.height)
             }
 
             // 绘制骨骼连线
