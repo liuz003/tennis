@@ -1,4 +1,4 @@
-name: Build Unsigned iOS IPA (v2.5)
+name: Build Unsigned iOS IPA (v2.6)
 
 on:
   push:
@@ -49,15 +49,15 @@ jobs:
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/TennisVision3D.app"
           test -d "$APP_PATH"
-          rm -rf Payload TennisVision3D_v2.5_unsigned.ipa
+          rm -rf Payload TennisVision3D_v2.6_unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -r -y TennisVision3D_v2.5_unsigned.ipa Payload
-          ls -lh TennisVision3D_v2.5_unsigned.ipa
+          zip -r -y TennisVision3D_v2.6_unsigned.ipa Payload
+          ls -lh TennisVision3D_v2.6_unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TennisVision3D-v2.5-unsigned-ipa
-          path: TennisVision3D_v2.5_unsigned.ipa
+          name: TennisVision3D-v2.6-unsigned-ipa
+          path: TennisVision3D_v2.6_unsigned.ipa
           retention-days: 30

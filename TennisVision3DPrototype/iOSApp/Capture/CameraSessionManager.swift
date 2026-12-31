@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
 import CoreMedia
 import CoreVideo
 import Combine
@@ -16,7 +17,14 @@ final class CameraSessionManager: NSObject, ObservableObject {
     @Published var telemetry = LiveTelemetrySnapshot()
     @Published var shotCount = 0
     @Published var lastExportURLs: [URL] = []
-    @Published var statusMessage: String = "就绪：请将手机架于侧面或底线后 3–4m、高约 1.5m"
+    @Published var statusMessage: String = "就绪：请将手机架于侧面或斜前 45°、距人 3–4m"
+
+    // v2.6 单人三脚架免手动自动打点与 3 秒倒计时
+    @Published var autoMarkEnabled: Bool = true
+    @Published var autoMarkSensitivity: SwingSensitivity = .indoorNormal
+    @Published var useStartCountdown: Bool = true
+    @Published var recordingCountdown: Int = 0
+    @Published var lastAutoMarkNotice: String? = nil
 
     /// 供「练习教练」Tab 消费实时逐帧 Vision 3D 结果
     var onLivePoseFrame: ((FramePoseRecord) -> Void)?
@@ -33,8 +41,26 @@ final class CameraSessionManager: NSObject, ObservableObject {
     let captureSession = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "com.tenniscoach.camera.session")
+    private let videoDataQueue = DispatchQueue(label: "com.tenniscoach.camera.videodata", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "com.tenniscoach.vision.inference", qos: .userInitiated)
     private let stateLock = NSLock()
+
+    // v2.6 自动打点状态机（仅在 visionQueue 上读写）
+    private enum AutoMarkPhase {
+        case idle
+        case trackingPeak
+        case cooldown
+    }
+    private var autoRecFrames: [FramePoseRecord] = []
+    private var autoPhase: AutoMarkPhase = .idle
+    private var autoStableStreak: Int = 0
+    private var autoAboveStreak: Int = 0
+    private var autoPeakSpeed: Double = 0.0
+    private var autoPeakFrameIdx: Int = 0
+    private var autoPeakRelTime: Double = 0.0
+    private var autoPeakStartTime: Double = 0.0
+    private var autoCooldownUntil: Double = 0.0
+    private var countdownTask: Task<Void, Never>?
 
     // MARK: - Writer & Recording Buffers
     private var assetWriter: AVAssetWriter?
@@ -81,6 +107,9 @@ final class CameraSessionManager: NSObject, ObservableObject {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
+            if captureSession.isRunning && !captureSession.inputs.isEmpty {
+                return
+            }
             DispatchQueue.main.async { self.cameraAuthDenied = false }
             sessionQueue.async { [weak self] in
                 self?.setupSession()
@@ -186,7 +215,7 @@ final class CameraSessionManager: NSObject, ObservableObject {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ]
         videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.setSampleBufferDelegate(self, queue: sessionQueue)
+        videoOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
 
         guard captureSession.canAddOutput(videoOutput) else {
             captureSession.commitConfiguration()
@@ -263,6 +292,38 @@ final class CameraSessionManager: NSObject, ObservableObject {
     // MARK: - Recording Control
 
     func startRecording() {
+        guard !isRecording && recordingCountdown == 0 else { return }
+        if useStartCountdown {
+            countdownTask?.cancel()
+            recordingCountdown = 3
+            statusMessage = "准备倒计时 3s，请走回击球位..."
+            countdownTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                for n in [3, 2, 1] {
+                    if Task.isCancelled { return }
+                    self.recordingCountdown = n
+                    self.statusMessage = "准备录制... \(n)"
+                    AudioServicesPlaySystemSound(1104)
+                    try? await Task.sleep(nanoseconds: 850_000_000)
+                }
+                if Task.isCancelled { return }
+                self.recordingCountdown = 0
+                AudioServicesPlaySystemSound(1057)
+                self.beginActualRecording()
+            }
+        } else {
+            beginActualRecording()
+        }
+    }
+
+    func cancelRecordingCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        recordingCountdown = 0
+        statusMessage = "已取消录制倒计时"
+    }
+
+    private func beginActualRecording() {
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording else { return }
             let formatter = DateFormatter()
@@ -303,19 +364,52 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 self.liveAttemptedCount = 0
                 self.stateLock.unlock()
 
+                self.visionQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.autoRecFrames.removeAll(keepingCapacity: true)
+                    self.autoPhase = .idle
+                    self.autoStableStreak = 0
+                    self.autoAboveStreak = 0
+                    self.autoPeakSpeed = 0.0
+                    self.autoPeakFrameIdx = 0
+                    self.autoPeakRelTime = 0.0
+                    self.autoPeakStartTime = 0.0
+                    self.autoCooldownUntil = 0.0
+                }
+
                 self.poseProcessor.resetTrackingLock()
 
                 DispatchQueue.main.async {
                     self.isRecording = true
                     self.shotCount = 0
+                    self.lastAutoMarkNotice = nil
                     self.lastExportURLs = []
-                    self.statusMessage = "录制中：\(sessionId)"
+                    self.statusMessage = self.autoMarkEnabled
+                        ? "录制中（自动打点已开启）：\(sessionId)"
+                        : "录制中：\(sessionId)"
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.statusMessage = "创建视频写入器失败：\(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    func undoLastImpact() {
+        stateLock.lock()
+        guard isRecording, !recordedImpacts.isEmpty else {
+            stateLock.unlock()
+            return
+        }
+        recordedImpacts.removeLast()
+        let count = recordedImpacts.count
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.shotCount = count
+            self.lastAutoMarkNotice = "已撤销上一拍（当前 \(count) 拍）"
+            self.statusMessage = "已撤销上一拍，当前已打点 \(count) 拍"
         }
     }
 
@@ -395,17 +489,10 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 let totalDuration = max(0.001, (frames.last?.relativeTimeSec ?? 0) - (frames.first?.relativeTimeSec ?? 0))
                 let measuredFps = totalVideoFrames > 1 ? Double(totalVideoFrames - 1) / totalDuration : Double(self.targetFps)
 
-                // 计算每拍几何汇总（若未打点，则以主腕 3D 速度峰值自动切 1 拍供快速自测）
+                // 计算每拍几何汇总（若全程未产生打点，则扫描全部帧自动检测多拍速度峰）
                 var effectiveImpacts = impacts
-                if effectiveImpacts.isEmpty, let autoFrame = self.detectFallbackPeakFrame(frames: frames) {
-                    effectiveImpacts.append(ImpactEvent(
-                        id: UUID(),
-                        source: "wrist_speed_peak",
-                        relativeTimeSec: autoFrame.relativeTimeSec,
-                        estimatedFrameIndex: autoFrame.frameIndex,
-                        peakAccelerationG: nil,
-                        stroke: self.currentStroke
-                    ))
+                if effectiveImpacts.isEmpty {
+                    effectiveImpacts = self.detectFallbackAutoImpacts(frames: frames)
                 }
 
                 let shots: [ShotMetricsSummary] = effectiveImpacts.enumerated().compactMap { idx, imp in
@@ -450,7 +537,7 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 )
 
                 let payload = SessionExportPayload(
-                    schemaVersion: "vision3d-mvp-v1.0",
+                    schemaVersion: "vision3d-live-v2.6",
                     metadata: metadata,
                     impacts: effectiveImpacts,
                     shots: shots,
@@ -469,25 +556,218 @@ final class CameraSessionManager: NSObject, ObservableObject {
         }
     }
 
-    private func detectFallbackPeakFrame(frames: [FramePoseRecord]) -> FramePoseRecord? {
-        guard frames.count > 4 else { return frames.first }
-        let key = (handedness == .right) ? VisionJointKey.rightWrist.rawValue : VisionJointKey.leftWrist.rawValue
-        var bestSpeed: Double = -1
-        var bestRecord: FramePoseRecord?
+    // MARK: - v2.6 实时自动打点（仅在 visionQueue 上调用）
+
+    private func processAutoImpact(record: FramePoseRecord, handednessSnapshot: Handedness) {
+        let rel = record.relativeTimeSec
+        autoRecFrames.append(record)
+        let cutoff = rel - 2.5
+        if let firstKeep = autoRecFrames.firstIndex(where: { $0.relativeTimeSec >= cutoff }), firstKeep > 0 {
+            autoRecFrames.removeFirst(firstKeep)
+        }
+
+        if record.poseDetected && record.poseConfidenceOk {
+            autoStableStreak += 1
+        } else {
+            autoStableStreak = 0
+        }
+
+        let wristKey = (handednessSnapshot == .right) ? VisionJointKey.rightWrist.rawValue : VisionJointKey.leftWrist.rawValue
+        let speed = Self.smoothedWristSpeed(in: autoRecFrames, wristKey: wristKey)
+        let rootSpd = Self.normalizedRootSpeed(in: autoRecFrames, windowSec: 0.25)
+        let th = autoMarkSensitivity.speedThresholdMps
+        let minDisp = autoMarkSensitivity.minDisplacementMeters
+
+        switch autoPhase {
+        case .idle:
+            if rel >= 0.8 && record.poseDetected && record.poseConfidenceOk && speed >= th && rootSpd <= 1.5 {
+                autoAboveStreak += 1
+            } else {
+                autoAboveStreak = 0
+            }
+            if autoStableStreak >= 6 && autoAboveStreak >= 3 {
+                autoPhase = .trackingPeak
+                autoPeakSpeed = speed
+                autoPeakFrameIdx = record.frameIndex
+                autoPeakRelTime = rel
+                autoPeakStartTime = rel
+                autoAboveStreak = 0
+            }
+
+        case .trackingPeak:
+            if speed > autoPeakSpeed {
+                autoPeakSpeed = speed
+                autoPeakFrameIdx = record.frameIndex
+                autoPeakRelTime = rel
+            }
+            if (rel - autoPeakRelTime) >= 0.14 || (rel - autoPeakStartTime) >= 0.35 {
+                let disp = Self.wristDisplacement(
+                    in: autoRecFrames,
+                    wristKey: wristKey,
+                    from: autoPeakRelTime - 0.25,
+                    to: autoPeakRelTime + 0.12
+                )
+                if disp >= minDisp {
+                    recordAutoImpact(
+                        frameIndex: autoPeakFrameIdx,
+                        relativeTimeSec: autoPeakRelTime,
+                        peakSpeed: autoPeakSpeed
+                    )
+                    autoCooldownUntil = rel + 1.4
+                    autoPhase = .cooldown
+                } else {
+                    autoPhase = .idle
+                }
+            }
+
+        case .cooldown:
+            if rel >= autoCooldownUntil {
+                autoPhase = .idle
+            }
+        }
+    }
+
+    private func recordAutoImpact(frameIndex: Int, relativeTimeSec: Double, peakSpeed: Double) {
+        stateLock.lock()
+        guard isRecording else {
+            stateLock.unlock()
+            return
+        }
+        // 与 Watch / 手动打点自动去重（±0.85s 内不重复记拍）
+        let isDup = recordedImpacts.contains { abs($0.relativeTimeSec - relativeTimeSec) < 0.85 }
+        guard !isDup else {
+            stateLock.unlock()
+            return
+        }
+        let impact = ImpactEvent(
+            id: UUID(),
+            source: "auto_vision_peak",
+            relativeTimeSec: relativeTimeSec,
+            estimatedFrameIndex: frameIndex,
+            peakAccelerationG: nil,
+            stroke: currentStroke
+        )
+        recordedImpacts.append(impact)
+        let count = recordedImpacts.count
+        stateLock.unlock()
+
+        AudioServicesPlaySystemSound(1057)
+        DispatchQueue.main.async {
+            self.shotCount = count
+            let notice = String(format: "⚡ 自动打点第 %d 拍 (%.1f m/s)", count, peakSpeed)
+            self.lastAutoMarkNotice = notice
+            self.statusMessage = notice
+        }
+    }
+
+    private static func smoothedWristSpeed(in frames: [FramePoseRecord], wristKey: String) -> Double {
+        let recent = frames.suffix(6)
+        var speeds: [Double] = []
+        var prevPt: SIMD3<Float>?
+        var prevT: Double?
+        for fr in recent {
+            guard fr.poseDetected, let pt = fr.joints3D?[wristKey]?.simd else { continue }
+            if let p0 = prevPt, let t0 = prevT {
+                let dt = fr.relativeTimeSec - t0
+                if dt >= 0.005 && dt <= 0.25 {
+                    let sp = Double(simd_distance(pt, p0)) / dt
+                    if sp.isFinite && sp <= 28.0 { speeds.append(sp) }
+                }
+            }
+            prevPt = pt
+            prevT = fr.relativeTimeSec
+        }
+        guard !speeds.isEmpty else { return 0.0 }
+        let tail = speeds.suffix(3)
+        return tail.reduce(0, +) / Double(tail.count)
+    }
+
+    private static func normalizedRootSpeed(in frames: [FramePoseRecord], windowSec: Double) -> Double {
+        guard let latest = frames.last,
+              let p1 = latest.joints2D?[VisionJointKey.root.rawValue] else { return 0.0 }
+        let targetT = latest.relativeTimeSec - windowSec
+        guard let prev = frames.last(where: { $0.relativeTimeSec <= targetT && $0.joints2D?[VisionJointKey.root.rawValue] != nil }),
+              let p0 = prev.joints2D?[VisionJointKey.root.rawValue] else { return 0.0 }
+        let dt = latest.relativeTimeSec - prev.relativeTimeSec
+        guard dt >= 0.05 else { return 0.0 }
+        return (Double(hypot(p1.x - p0.x, p1.y - p0.y)) * 2.6) / dt
+    }
+
+    private static func wristDisplacement(in frames: [FramePoseRecord], wristKey: String, from tStart: Double, to tEnd: Double) -> Double {
+        let pts: [SIMD3<Float>] = frames.compactMap { fr in
+            guard fr.relativeTimeSec >= tStart && fr.relativeTimeSec <= tEnd,
+                  fr.poseDetected,
+                  let p = fr.joints3D?[wristKey]?.simd else { return nil }
+            return p
+        }
+        guard pts.count >= 2 else { return 0.0 }
+        let first = pts[0]
+        var maxDist: Float = 0.0
+        for p in pts {
+            maxDist = max(maxDist, simd_distance(first, p))
+        }
+        return Double(maxDist)
+    }
+
+    private func detectFallbackAutoImpacts(frames: [FramePoseRecord]) -> [ImpactEvent] {
+        guard frames.count > 4 else { return [] }
+        let wristKey = (handedness == .right) ? VisionJointKey.rightWrist.rawValue : VisionJointKey.leftWrist.rawValue
+        let duration = (frames.last?.relativeTimeSec ?? 0) - (frames.first?.relativeTimeSec ?? 0)
+        let startCutoff = (duration > 5.0) ? ((frames.first?.relativeTimeSec ?? 0) + 1.5) : (frames.first?.relativeTimeSec ?? 0)
+        let endCutoff = (duration > 5.0) ? ((frames.last?.relativeTimeSec ?? 0) - 1.0) : (frames.last?.relativeTimeSec ?? 0)
+
+        var candidates: [(rec: FramePoseRecord, speed: Double)] = []
+        var bestFallback: (rec: FramePoseRecord, speed: Double)? = nil
+
         for i in 1..<frames.count {
-            if let p0 = frames[i - 1].joints3D?[key]?.simd,
-               let p1 = frames[i].joints3D?[key]?.simd {
-                let dt = frames[i].relativeTimeSec - frames[i - 1].relativeTimeSec
-                if dt > 1e-4 {
-                    let sp = Double(simd_distance(p1, p0)) / dt
-                    if sp > bestSpeed {
-                        bestSpeed = sp
-                        bestRecord = frames[i]
-                    }
+            guard let p0 = frames[i - 1].joints3D?[wristKey]?.simd,
+                  let p1 = frames[i].joints3D?[wristKey]?.simd else { continue }
+            let dt = frames[i].relativeTimeSec - frames[i - 1].relativeTimeSec
+            guard dt >= 0.005 && dt <= 0.25 else { continue }
+            let sp = Double(simd_distance(p1, p0)) / dt
+            guard sp.isFinite && sp <= 28.0 else { continue }
+            if bestFallback == nil || sp > bestFallback!.speed {
+                bestFallback = (frames[i], sp)
+            }
+            let t = frames[i].relativeTimeSec
+            if t >= startCutoff && t <= endCutoff && sp >= 3.0 {
+                let disp = Self.wristDisplacement(in: frames, wristKey: wristKey, from: t - 0.25, to: t + 0.12)
+                if disp >= 0.35 {
+                    candidates.append((frames[i], sp))
                 }
             }
         }
-        return bestRecord ?? frames[frames.count / 2]
+
+        // 按速度降序做 >= 1.5s 非极大值抑制
+        var picked: [ImpactEvent] = []
+        for cand in candidates.sorted(by: { $0.speed > $1.speed }) {
+            let t = cand.rec.relativeTimeSec
+            if picked.contains(where: { abs($0.relativeTimeSec - t) < 1.5 }) { continue }
+            picked.append(ImpactEvent(
+                id: UUID(),
+                source: "wrist_speed_peak",
+                relativeTimeSec: t,
+                estimatedFrameIndex: cand.rec.frameIndex,
+                peakAccelerationG: nil,
+                stroke: currentStroke
+            ))
+        }
+        picked.sort { $0.relativeTimeSec < $1.relativeTimeSec }
+
+        if !picked.isEmpty {
+            return picked
+        }
+        if let best = bestFallback {
+            return [ImpactEvent(
+                id: UUID(),
+                source: "wrist_speed_peak",
+                relativeTimeSec: best.rec.relativeTimeSec,
+                estimatedFrameIndex: best.rec.frameIndex,
+                peakAccelerationG: nil,
+                stroke: currentStroke
+            )]
+        }
+        return []
     }
 
     private static func estimateBodyHeightFraction(joints2D: [String: Point2D]?) -> Double? {
@@ -588,6 +868,10 @@ extension CameraSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             if record.poseDetected { self.liveDetectedCount += 1 }
             let detRate = Double(self.liveDetectedCount) / Double(max(1, self.liveAttemptedCount))
             self.stateLock.unlock()
+
+            if currentlyRecording && self.autoMarkEnabled {
+                self.processAutoImpact(record: record, handednessSnapshot: handednessSnapshot)
+            }
 
             self.onLivePoseFrame?(record)
 

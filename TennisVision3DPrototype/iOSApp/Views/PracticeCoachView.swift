@@ -17,9 +17,6 @@ struct PracticeCoachView: View {
 
     var body: some View {
         ZStack {
-            CameraPreviewView(session: camera.captureSession, isActive: isActiveTab)
-                .ignoresSafeArea()
-
             SkeletonOverlayView(
                 joints2D: camera.telemetry.liveJoints2D,
                 handedness: coach.handedness,
@@ -57,17 +54,17 @@ struct PracticeCoachView: View {
             .animation(.easeOut(duration: 0.2), value: coach.lastFeedback?.id)
         }
         .onAppear {
-            camera.handedness = coach.handedness
-            camera.currentStroke = coach.technique.strokeType
-            camera.onLivePoseFrame = { rec in
-                Task { @MainActor in
-                    coach.ingestLiveFrame(rec)
-                }
+            if isActiveTab {
+                activateCoachBridge()
             }
         }
-        .onDisappear {
-            camera.onLivePoseFrame = nil
-            coach.pausePractice()
+        .onChange(of: isActiveTab) { _, active in
+            if active {
+                activateCoachBridge()
+            } else {
+                camera.onLivePoseFrame = nil
+                coach.pausePractice()
+            }
         }
         .onChange(of: coach.handedness) { _, newValue in
             camera.handedness = newValue
@@ -83,6 +80,16 @@ struct PracticeCoachView: View {
         }
         .sheet(isPresented: $coach.showSetCompleteSheet) {
             setCompleteSheet
+        }
+    }
+
+    private func activateCoachBridge() {
+        camera.handedness = coach.handedness
+        camera.currentStroke = coach.technique.strokeType
+        camera.onLivePoseFrame = { rec in
+            Task { @MainActor in
+                coach.ingestLiveFrame(rec)
+            }
         }
     }
 

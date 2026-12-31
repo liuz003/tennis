@@ -14,9 +14,6 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            CameraPreviewView(session: camera.captureSession, isActive: isActiveTab)
-                .ignoresSafeArea()
-
             SkeletonOverlayView(
                 joints2D: camera.telemetry.liveJoints2D,
                 handedness: handedness,
@@ -26,16 +23,38 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
+            if camera.recordingCountdown > 0 {
+                Text("\(camera.recordingCountdown)")
+                    .font(.system(size: 112, weight: .black, design: .rounded))
+                    .foregroundStyle(.yellow)
+                    .shadow(color: .black.opacity(0.75), radius: 14)
+                    .padding(32)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .allowsHitTesting(false)
+            }
+
             VStack(spacing: 10) {
                 telemetryHUD
+                if camera.isRecording {
+                    recordingStatusPill
+                }
                 Spacer()
+                if let notice = camera.lastAutoMarkNotice, camera.isRecording {
+                    Text(notice)
+                        .font(.caption.bold())
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(.yellow, in: Capsule())
+                        .transition(.opacity)
+                }
                 controlDock
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
         .onAppear {
-            syncConfigToCamera()
+            if isActiveTab { syncConfigToCamera() }
             watchSync.onWatchImpactReceived = { watchEpoch, peakG in
                 camera.markImpact(
                     source: "watch_imu",
@@ -45,6 +64,9 @@ struct ContentView: View {
                     watchRttSec: watchSync.lastClockSyncRttSec
                 )
             }
+        }
+        .onChange(of: isActiveTab) { _, active in
+            if active { syncConfigToCamera() }
         }
         .onChange(of: handedness) { _, _ in syncConfigToCamera() }
         .onChange(of: stroke) { _, _ in syncConfigToCamera() }
@@ -141,6 +163,28 @@ struct ContentView: View {
         return String(format: "%.1f°", v)
     }
 
+    private var recordingStatusPill: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(.red)
+                .frame(width: 10, height: 10)
+            Text("录制中 · 已打点 \(camera.shotCount) 拍")
+                .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(.white)
+            if camera.autoMarkEnabled {
+                Text("自动")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.green, in: Capsule())
+                    .foregroundStyle(.black)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.75), in: Capsule())
+    }
+
     // MARK: - 底部采集与验证控制区
     private var controlDock: some View {
         VStack(spacing: 10) {
@@ -148,6 +192,48 @@ struct ContentView: View {
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(2)
+
+            // v2.6 单人拍摄免手动行：自动打点 / 灵敏度 / 3秒倒计时
+            HStack(spacing: 8) {
+                Button {
+                    camera.autoMarkEnabled.toggle()
+                } label: {
+                    Label(
+                        camera.autoMarkEnabled ? "自动打点: 开" : "自动打点: 关",
+                        systemImage: camera.autoMarkEnabled ? "bolt.fill" : "bolt.slash"
+                    )
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(camera.autoMarkEnabled ? Color.green : Color.white.opacity(0.16), in: Capsule())
+                    .foregroundStyle(camera.autoMarkEnabled ? .black : .white)
+                }
+
+                if camera.autoMarkEnabled {
+                    Picker("灵敏度", selection: $camera.autoMarkSensitivity) {
+                        ForEach(SwingSensitivity.allCases) { sv in
+                            Text(sv.title).tag(sv)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.yellow)
+                    .font(.caption2)
+                }
+
+                Spacer()
+
+                Button {
+                    camera.useStartCountdown.toggle()
+                } label: {
+                    Text(camera.useStartCountdown ? "3s倒计时: 开" : "3s倒计时: 关")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(camera.useStartCountdown ? Color.cyan.opacity(0.85) : Color.white.opacity(0.16), in: Capsule())
+                        .foregroundStyle(camera.useStartCountdown ? .black : .white)
+                }
+            }
+            .disabled(camera.isRecording || camera.recordingCountdown > 0)
 
             // 参数行：拍型 / 左右手 / 机位 / Vision 抽帧
             HStack(spacing: 8) {
@@ -183,10 +269,10 @@ struct ContentView: View {
                 .padding(.vertical, 5)
                 .background(.white.opacity(0.18), in: Capsule())
             }
-            .disabled(camera.isRecording)
+            .disabled(camera.isRecording || camera.recordingCountdown > 0)
 
-            // 操作行：Watch 校时 / 录制开关 / 手动触球打点 / 导出
-            HStack(spacing: 14) {
+            // 操作行：Watch 校时 / 录制开关 / 手动触球打点+撤销 / 导出
+            HStack(spacing: 12) {
                 Button {
                     watchSync.syncClockWithWatch()
                 } label: {
@@ -201,7 +287,9 @@ struct ContentView: View {
                 Spacer()
 
                 Button {
-                    if camera.isRecording {
+                    if camera.recordingCountdown > 0 {
+                        camera.cancelRecordingCountdown()
+                    } else if camera.isRecording {
                         camera.stopRecordingAndExport(watchClockOffsetSec: watchSync.clockOffsetSec)
                     } else {
                         camera.startRecording()
@@ -209,12 +297,16 @@ struct ContentView: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .stroke(.white, lineWidth: 4)
+                            .stroke(camera.recordingCountdown > 0 ? .yellow : .white, lineWidth: 4)
                             .frame(width: 66, height: 66)
                         if camera.isRecording {
                             RoundedRectangle(cornerRadius: 6)
                                 .fill(.red)
                                 .frame(width: 26, height: 26)
+                        } else if camera.recordingCountdown > 0 {
+                            Image(systemName: "xmark")
+                                .font(.title2.bold())
+                                .foregroundStyle(.yellow)
                         } else {
                             Circle()
                                 .fill(.red)
@@ -226,19 +318,37 @@ struct ContentView: View {
                 Spacer()
 
                 if camera.isRecording {
-                    Button {
-                        camera.markImpact(source: "manual_tap")
-                    } label: {
-                        VStack(spacing: 2) {
-                            Text("+1 拍")
-                                .font(.caption.bold())
-                            Text("\(camera.shotCount)/20")
-                                .font(.caption2.monospacedDigit())
+                    HStack(spacing: 8) {
+                        Button {
+                            camera.undoLastImpact()
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.caption.bold())
+                                Text("撤销")
+                                    .font(.system(size: 10))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(.white.opacity(camera.shotCount > 0 ? 0.22 : 0.08), in: Capsule())
+                            .foregroundStyle(camera.shotCount > 0 ? .white : .gray)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(.yellow, in: Capsule())
-                        .foregroundStyle(.black)
+                        .disabled(camera.shotCount == 0)
+
+                        Button {
+                            camera.markImpact(source: "manual_tap")
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("+1 拍")
+                                    .font(.caption.bold())
+                                Text("\(camera.shotCount)/20")
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.yellow, in: Capsule())
+                            .foregroundStyle(.black)
+                        }
                     }
                 } else {
                     Button {

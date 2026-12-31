@@ -27,7 +27,7 @@ struct OfflineBatchView: View {
                     logsSection
                 }
             }
-            .navigationTitle("离线 MP4 双路批跑 (v2.5)")
+            .navigationTitle("离线 MP4 双路批跑 (v2.6)")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
                 processor.scanOfflineInputDirectory()
