@@ -22,8 +22,12 @@ enum TennisBiomechanicsEngine {
     static let torsoLenMinMeters: Double = 0.25
     static let torsoLenMaxMeters: Double = 0.90
 
-    /// PRD v1.2 §5：R1 首版仅开启正手与双反；单反 (BH.1H) 进入保护态默认关闭语音，绝不使用职业 148.42°
-    static func isR1VoiceEnabled(for stroke: StrokeType) -> Bool {
+    /// 2027-01-01 试点前审核建议：第一轮 3 人正手试点期间，R1 正手/双反默认先静默，单反继续保护；
+    /// 后台仍通过 `r1ShadowState` 与 `r1RawState` 记录对照，绝不对单反使用职业 148.42°。
+    static func isR1VoiceEnabled(for stroke: StrokeType, pilotSilentR1: Bool = true) -> Bool {
+        if pilotSilentR1 {
+            return false
+        }
         switch stroke {
         case .forehand, .backhand2H: return true
         case .backhand1H, .serve:    return false
@@ -215,7 +219,13 @@ enum TennisBiomechanicsEngine {
         stroke: StrokeType,
         handedness: Handedness,
         halfWindowSec: Double = 1.5,
-        r2PostWindowMaxSec: Double? = nil
+        r2PostWindowMaxSec: Double? = nil,
+        pilotSilentR1: Bool = true,
+        contactVisible: Bool = true,
+        eventType: String = "",
+        spokenRule: String = "none",
+        spokenDelayMs: Double? = nil,
+        watchFrameDelta: Double? = nil
     ) -> ShotMetricsSummary? {
         guard !frames.isEmpty else { return nil }
         let effectiveR2WindowSec = r2PostWindowMaxSec ?? defaultR2PostWindowSec(for: stroke)
@@ -488,28 +498,41 @@ enum TennisBiomechanicsEngine {
             r2FinishDistMin = distVals.min()
         }
 
-        // MARK: - 暂行三态规则评估（严格 silent_missing；BH.1H R1 强制保护态静默）
-        let r1VoiceEnabled = isR1VoiceEnabled(for: stroke)
+        // MARK: - 三层口径规则评估（原始数值 / 最终状态含静默原因 / 实际播报）
+        let r1VoiceEnabled = isR1VoiceEnabled(for: stroke, pilotSilentR1: pilotSilentR1)
         let contactConfidenceOk = windowFrames[contactLocalIdx].poseConfidenceOk && windowFrames[contactLocalIdx].consecutiveDropCount <= 3
 
-        let r1ShadowState: RuleEvalState = {
-            guard contactConfidenceOk,
-                  torsoLenValid,
-                  let th = provisionalR1ElbowThreshold(for: stroke),
+        let r1RawState: RuleEvalState = {
+            guard let th = provisionalR1ElbowThreshold(for: stroke),
                   let el = elbowAtContact, el.isFinite else {
                 return .silentMissing
             }
             return (el < th) ? .trigger : .noTrigger
         }()
 
-        // PRD v1.2 §5：BH.1H R1 首版进入保护态（默认关闭语音），对外状态严格输出 silent_missing；后台对照保存在 r1ShadowState
-        let r1State: RuleEvalState = r1VoiceEnabled ? r1ShadowState : .silentMissing
+        let r1ShadowState: RuleEvalState = {
+            guard contactVisible,
+                  contactConfidenceOk,
+                  torsoLenValid else {
+                return .silentMissing
+            }
+            return r1RawState
+        }()
 
-        let r2State: RuleEvalState = {
-            guard let th = provisionalR2Thresholds(for: stroke),
-                  torsoLenValid,
-                  postContactPoseFrac >= 0.80,
-                  !postHasConsecutiveDropViolation else {
+        let r1State: RuleEvalState = (contactVisible && r1VoiceEnabled) ? r1ShadowState : .silentMissing
+        let r1SilenceReason: String = {
+            if r1State != .silentMissing { return "" }
+            if !contactVisible { return "contact_not_visible" }
+            if stroke == .backhand1H { return "bh1h_protected" }
+            if stroke == .serve { return "stroke_unsupported" }
+            if pilotSilentR1 { return "pilot_r1_silenced" }
+            if !contactConfidenceOk { return "low_confidence" }
+            if !torsoLenValid { return "torso_out_of_range" }
+            return "missing_elbow"
+        }()
+
+        let r2RawState: RuleEvalState = {
+            guard let th = provisionalR2Thresholds(for: stroke) else {
                 return .silentMissing
             }
             var triggered = 0
@@ -532,6 +555,27 @@ enum TennisBiomechanicsEngine {
             if triggered >= 2 { return .trigger }
             if triggered + missing >= 2 { return .silentMissing }
             return .noTrigger
+        }()
+
+        let r2State: RuleEvalState = {
+            guard contactVisible,
+                  provisionalR2Thresholds(for: stroke) != nil,
+                  torsoLenValid,
+                  postContactPoseFrac >= 0.80,
+                  !postHasConsecutiveDropViolation else {
+                return .silentMissing
+            }
+            return r2RawState
+        }()
+
+        let r2SilenceReason: String = {
+            if r2State != .silentMissing { return "" }
+            if !contactVisible { return "contact_not_visible" }
+            if provisionalR2Thresholds(for: stroke) == nil { return "stroke_unsupported" }
+            if !torsoLenValid { return "torso_out_of_range" }
+            if postContactPoseFrac < 0.80 { return "post_pose_frac_low" }
+            if postHasConsecutiveDropViolation { return "consecutive_drop_gt_3" }
+            return "missing_features"
         }()
 
         // R4 探索指标（centerHead 逐轴中值滤波后相对肩中点高度变化，静默记录）
@@ -594,7 +638,15 @@ enum TennisBiomechanicsEngine {
             r4HeadRiseExploratoryTorso: round3(r4HeadRise),
             r1VoiceEnabled: r1VoiceEnabled,
             r1ShadowState: r1ShadowState.rawValue,
-            r2PostWindowSec: effectiveR2WindowSec
+            r2PostWindowSec: effectiveR2WindowSec,
+            r1RawState: r1RawState.rawValue,
+            r2RawState: r2RawState.rawValue,
+            r1SilenceReason: r1SilenceReason,
+            r2SilenceReason: r2SilenceReason,
+            spokenRule: spokenRule,
+            spokenDelayMs: round1(spokenDelayMs),
+            watchFrameDelta: round1(watchFrameDelta),
+            eventType: eventType
         )
     }
 }

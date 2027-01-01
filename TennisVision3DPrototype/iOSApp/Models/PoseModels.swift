@@ -197,6 +197,16 @@ struct ShotMetricsSummary: Codable, Identifiable {
     let r1VoiceEnabled: Bool
     let r1ShadowState: String
     let r2PostWindowSec: Double
+
+    // v2.7 试点前审计升级：三层口径分离（原始数值 / 最终状态含静默原因 / 实际播报）+ Watch 同步差 + 事件类型
+    let r1RawState: String
+    let r2RawState: String
+    let r1SilenceReason: String
+    let r2SilenceReason: String
+    let spokenRule: String
+    let spokenDelayMs: Double?
+    let watchFrameDelta: Double?
+    let eventType: String
 }
 
 struct SessionMetadata: Codable {
@@ -218,6 +228,9 @@ struct SessionMetadata: Codable {
     let p90InferenceMs: Double
     let videoFilename: String
     let watchClockOffsetSec: Double?
+    /// v2.7：单列 Watch 同步缺失与高 RTT 丢弃计数，避免漏记失败
+    let watchMissingCount: Int?
+    let watchDroppedHighRttCount: Int?
 }
 
 struct SessionExportPayload: Codable {

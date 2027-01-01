@@ -12,6 +12,8 @@ struct ManifestEntry: Equatable {
     let handedness: Handedness
     let contactFrame: Int?
     let cameraAngle: CameraAngleLabel?
+    let eventType: String
+    let contactVisible: Bool
 }
 
 /// 待批跑的单个离线视频切片
@@ -253,7 +255,11 @@ final class OfflineBatchProcessor: ObservableObject {
                         stroke: clipStroke,
                         handedness: clipHandedness,
                         halfWindowSec: 2.0,
-                        r2PostWindowMaxSec: nil
+                        r2PostWindowMaxSec: nil,
+                        pilotSilentR1: true,
+                        contactVisible: entry?.contactVisible ?? true,
+                        eventType: entry?.eventType ?? "",
+                        spokenRule: "none"
                     ) {
                         allShots.append(summary)
                         let r1 = summary.r1ProvisionalState
@@ -320,11 +326,13 @@ final class OfflineBatchProcessor: ObservableObject {
                 meanInferenceMs: (meanInfMs * 10.0).rounded() / 10.0,
                 p90InferenceMs: (p90InfMs * 10.0).rounded() / 10.0,
                 videoFilename: "offline_batch_\(itemsToRun.count)_clips",
-                watchClockOffsetSec: nil
+                watchClockOffsetSec: nil,
+                watchMissingCount: allShots.count,
+                watchDroppedHighRttCount: 0
             )
 
             let payload = SessionExportPayload(
-                schemaVersion: "vision3d-offline-v2.3",
+                schemaVersion: "vision3d-offline-v2.7",
                 metadata: metadata,
                 impacts: allImpacts,
                 shots: allShots,
@@ -453,8 +461,10 @@ final class OfflineBatchProcessor: ObservableObject {
         let strokeIdx = headers.firstIndex(of: "stroke")
         let bhIdx = headers.firstIndex(of: "bh_type")
         let handIdx = headers.firstIndex(of: "handedness")
-        let cfIdx = headers.firstIndex(of: "contact_frame")
+        let cfIdx = headers.firstIndex(of: "contact_frame_verified") ?? headers.firstIndex(of: "contact_frame")
         let angleIdx = headers.firstIndex(of: "camera_angle")
+        let eventIdx = headers.firstIndex(of: "event_type")
+        let visIdx = headers.firstIndex(of: "contact_visible")
 
         var map: [String: ManifestEntry] = [:]
         for line in lines.dropFirst() {
@@ -486,12 +496,19 @@ final class OfflineBatchProcessor: ObservableObject {
             let angRaw = angleIdx.flatMap { $0 < cols.count ? cols[$0] : nil } ?? ""
             let camAngle = CameraAngleLabel.allCases.first { $0.rawValue.lowercased() == angRaw.lowercased() }
 
+            let evRaw = (eventIdx.flatMap { $0 < cols.count ? cols[$0] : nil } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let visRaw = (visIdx.flatMap { $0 < cols.count ? cols[$0] : nil } ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isUnratable = (evRaw == "unratable" || evRaw == "不可判")
+            let contactVisible = !isUnratable && !(visRaw == "0" || visRaw == "false" || visRaw == "no" || visRaw == "否")
+
             map[sid] = ManifestEntry(
                 shotId: sid,
                 stroke: stroke,
                 handedness: hand,
                 contactFrame: cf,
-                cameraAngle: camAngle
+                cameraAngle: camAngle,
+                eventType: evRaw,
+                contactVisible: contactVisible
             )
         }
         return map

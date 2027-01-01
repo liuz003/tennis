@@ -56,7 +56,9 @@ enum SessionExporter {
             "r2_wrist_finish_shoulder_dist_min_torso",
             "r1_provisional_state", "r2_k2_provisional_state",
             "r4_head_rise_exploratory_torso",
-            "r1_voice_enabled", "r1_shadow_state", "r2_post_window_sec"
+            "r1_voice_enabled", "r1_shadow_state", "r2_post_window_sec",
+            "r1_raw_state", "r2_raw_state", "r1_silence_reason", "r2_silence_reason",
+            "spoken_rule", "spoken_delay_ms", "watch_frame_delta", "event_type"
         ].joined(separator: ",")
 
         func fmt(_ v: Double?) -> String { v.map { String($0) } ?? "" }
@@ -79,7 +81,9 @@ enum SessionExporter {
                 fmt(s.r2WristFinishShoulderDistMinTorso),
                 s.r1ProvisionalState, s.r2K2ProvisionalState,
                 fmt(s.r4HeadRiseExploratoryTorso),
-                s.r1VoiceEnabled ? "true" : "false", s.r1ShadowState, String(s.r2PostWindowSec)
+                s.r1VoiceEnabled ? "true" : "false", s.r1ShadowState, String(s.r2PostWindowSec),
+                s.r1RawState, s.r2RawState, s.r1SilenceReason, s.r2SilenceReason,
+                s.spokenRule, fmt(s.spokenDelayMs), fmt(s.watchFrameDelta), s.eventType
             ].joined(separator: ",")
         }
 

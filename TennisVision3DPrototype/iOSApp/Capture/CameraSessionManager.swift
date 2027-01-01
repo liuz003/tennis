@@ -3,6 +3,7 @@ import AVFoundation
 import AudioToolbox
 import CoreMedia
 import CoreVideo
+import CoreImage
 import Combine
 import UIKit
 
@@ -71,9 +72,12 @@ final class CameraSessionManager: NSObject, ObservableObject {
     private var recordingFrameIndex: Int = 0
     private var recordedFrames: [FramePoseRecord] = []
     private var recordedImpacts: [ImpactEvent] = []
+    private var watchDroppedHighRttCount: Int = 0
 
     // MARK: - Vision & Perf Tracking
     private let poseProcessor = Vision3DPoseProcessor()
+    private let evidenceCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var latestVisionPixelBuffer: CVPixelBuffer?
     private var isVisionBusy = false
     private var liveFrameCounter: Int = 0
     private var cameraFpsWindow: [Double] = []
@@ -360,6 +364,7 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 self.recordingFrameIndex = 0
                 self.recordedFrames.removeAll(keepingCapacity: true)
                 self.recordedImpacts.removeAll(keepingCapacity: true)
+                self.watchDroppedHighRttCount = 0
                 self.liveDetectedCount = 0
                 self.liveAttemptedCount = 0
                 self.stateLock.unlock()
@@ -396,6 +401,22 @@ final class CameraSessionManager: NSObject, ObservableObject {
         }
     }
 
+    func captureLatestEvidenceJPEG(maxWidth: CGFloat = 480) -> Data? {
+        stateLock.lock()
+        let pb = latestVisionPixelBuffer
+        stateLock.unlock()
+        guard let pb else { return nil }
+        var ciImage = CIImage(cvPixelBuffer: pb)
+        let extent = ciImage.extent
+        guard extent.width > 1, extent.height > 1 else { return nil }
+        if extent.width > maxWidth {
+            let scale = maxWidth / extent.width
+            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        guard let cg = evidenceCIContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+        return UIImage(cgImage: cg).jpegData(compressionQuality: 0.72)
+    }
+
     func undoLastImpact() {
         stateLock.lock()
         guard isRecording, !recordedImpacts.isEmpty else {
@@ -414,8 +435,11 @@ final class CameraSessionManager: NSObject, ObservableObject {
     }
 
     func markImpact(source: String = "manual_tap", peakG: Double? = nil, watchEventEpochSec: Double? = nil, watchOffsetSec: Double? = nil, watchRttSec: Double? = nil) {
-        // PRD v1.2 §5/§7：多端时间戳同步误差 >300ms 自动丢弃，避免错帧锚定
+        // PRD v1.2 §5/§7：多端时间戳同步误差 >300ms 自动丢弃，同时计入缺失/丢弃统计
         if let rtt = watchRttSec, rtt > 0.300 {
+            stateLock.lock()
+            watchDroppedHighRttCount += 1
+            stateLock.unlock()
             DispatchQueue.main.async {
                 self.statusMessage = String(format: "已丢弃超时钟误差的 Watch 打点 (RTT %.0fms > 300ms)", rtt * 1000.0)
             }
@@ -483,6 +507,7 @@ final class CameraSessionManager: NSObject, ObservableObject {
                 let videoURL = self.currentVideoURL
                 let frames = self.recordedFrames.sorted { $0.frameIndex < $1.frameIndex }
                 let impacts = self.recordedImpacts
+                let droppedHighRtt = self.watchDroppedHighRttCount
                 let totalVideoFrames = self.recordingFrameIndex
                 self.stateLock.unlock()
 
@@ -495,8 +520,22 @@ final class CameraSessionManager: NSObject, ObservableObject {
                     effectiveImpacts = self.detectFallbackAutoImpacts(frames: frames)
                 }
 
+                let wristKey = (self.handedness == .right) ? VisionJointKey.rightWrist.rawValue : VisionJointKey.leftWrist.rawValue
+                var watchMissingCount = 0
+
                 let shots: [ShotMetricsSummary] = effectiveImpacts.enumerated().compactMap { idx, imp in
                     let shotId = String(format: "%@_S%02d", sessionId, idx + 1)
+                    var watchDelta: Double? = nil
+                    if imp.source == "watch_imu" {
+                        if let peakIdx = Self.nearestWristPeakFrameIndex(in: frames, wristKey: wristKey, aroundTimeSec: imp.relativeTimeSec, halfWindowSec: 0.35) {
+                            let scaleTo30fps = measuredFps > 1.0 ? (30.0 / measuredFps) : 1.0
+                            watchDelta = Double(imp.estimatedFrameIndex - peakIdx) * scaleTo30fps
+                        } else {
+                            watchMissingCount += 1
+                        }
+                    } else {
+                        watchMissingCount += 1
+                    }
                     return TennisBiomechanicsEngine.analyzeShot(
                         shotId: shotId,
                         shotIndex: idx + 1,
@@ -505,7 +544,10 @@ final class CameraSessionManager: NSObject, ObservableObject {
                         contactSource: imp.source,
                         stroke: imp.stroke,
                         handedness: self.handedness,
-                        r2PostWindowMaxSec: TennisBiomechanicsEngine.defaultR2PostWindowSec(for: imp.stroke)
+                        r2PostWindowMaxSec: TennisBiomechanicsEngine.defaultR2PostWindowSec(for: imp.stroke),
+                        pilotSilentR1: true,
+                        spokenRule: "none",
+                        watchFrameDelta: watchDelta
                     )
                 }
 
@@ -533,11 +575,13 @@ final class CameraSessionManager: NSObject, ObservableObject {
                     meanInferenceMs: (meanInf * 10.0).rounded() / 10.0,
                     p90InferenceMs: (p90Inf * 10.0).rounded() / 10.0,
                     videoFilename: videoURL?.lastPathComponent ?? "",
-                    watchClockOffsetSec: watchClockOffsetSec
+                    watchClockOffsetSec: watchClockOffsetSec,
+                    watchMissingCount: watchMissingCount,
+                    watchDroppedHighRttCount: droppedHighRtt
                 )
 
                 let payload = SessionExportPayload(
-                    schemaVersion: "vision3d-live-v2.6",
+                    schemaVersion: "vision3d-live-v2.7",
                     metadata: metadata,
                     impacts: effectiveImpacts,
                     shots: shots,
@@ -770,6 +814,25 @@ final class CameraSessionManager: NSObject, ObservableObject {
         return []
     }
 
+    private static func nearestWristPeakFrameIndex(in frames: [FramePoseRecord], wristKey: String, aroundTimeSec: Double, halfWindowSec: Double) -> Int? {
+        var bestIdx: Int? = nil
+        var bestSpeed: Double = 0.0
+        for i in 1..<frames.count {
+            let t = frames[i].relativeTimeSec
+            guard abs(t - aroundTimeSec) <= halfWindowSec,
+                  let p0 = frames[i - 1].joints3D?[wristKey]?.simd,
+                  let p1 = frames[i].joints3D?[wristKey]?.simd else { continue }
+            let dt = t - frames[i - 1].relativeTimeSec
+            guard dt >= 0.005 && dt <= 0.25 else { continue }
+            let sp = Double(simd_distance(p1, p0)) / dt
+            if sp.isFinite && sp <= 28.0 && sp > bestSpeed {
+                bestSpeed = sp
+                bestIdx = frames[i].frameIndex
+            }
+        }
+        return bestIdx
+    }
+
     private static func estimateBodyHeightFraction(joints2D: [String: Point2D]?) -> Double? {
         guard let j = joints2D else { return nil }
         let keys: [VisionJointKey] = [
@@ -861,6 +924,7 @@ extension CameraSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             let vFps = Double(self.visionFpsWindow.count)
 
             self.stateLock.lock()
+            self.latestVisionPixelBuffer = pixelBuffer
             if currentlyRecording {
                 self.recordedFrames.append(record)
             }

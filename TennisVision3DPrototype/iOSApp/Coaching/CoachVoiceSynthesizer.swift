@@ -14,7 +14,7 @@ enum CoachAudioMode: String, CaseIterable, Identifiable {
         switch self {
         case .voiceAndTone: return "语音+提示音"
         case .toneOnly: return "仅提示音"
-        case .muted: return "静音"
+        case .muted: return "静音(仅回放)"
         }
     }
 }
@@ -30,17 +30,22 @@ struct VoiceOption: Identifiable, Hashable {
     var isHighQuality: Bool { qualityRank >= 2 }
 }
 
-/// 练习模式语音与提示音播报器（v2.5）：
-/// - 自动优先选择 iOS 已下载的 Premium / Enhanced 神经中文语音
-/// - 优化语速与停顿，配合 AudioToolbox 清脆提示音降低机械感
-/// - 支持「语音+提示音 / 仅提示音 / 静音」三档切换与音色试听
-final class CoachVoiceSynthesizer: NSObject {
+/// 练习模式语音与提示音播报器（v2.7 试点前审计版）：
+/// - 默认静音（仅记录与练后回放），需手动开启提示音或语音，避免试点阶段误报干扰
+/// - 实现 AVSpeechSynthesizerDelegate.didStart 记录真实起播时间戳，支持耳机起播延迟实测
+final class CoachVoiceSynthesizer: NSObject, AVSpeechSynthesizerDelegate {
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioSessionConfigured = false
+    private var pendingStartCallback: ((Double) -> Void)?
 
-    var audioMode: CoachAudioMode = .voiceAndTone
+    var audioMode: CoachAudioMode = .muted
     var preferredVoiceIdentifier: String? = nil
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
     static func availableChineseVoices() -> [VoiceOption] {
         let all = AVSpeechSynthesisVoice.speechVoices().filter {
@@ -110,16 +115,23 @@ final class CoachVoiceSynthesizer: NSObject {
         audioSessionConfigured = true
     }
 
-    func speak(_ text: String, interrupt: Bool = true, forceVoice: Bool = false) {
-        guard forceVoice || audioMode == .voiceAndTone else { return }
+    @discardableResult
+    func speak(
+        _ text: String,
+        interrupt: Bool = true,
+        forceVoice: Bool = false,
+        onDidStart: ((Double) -> Void)? = nil
+    ) -> Bool {
+        guard forceVoice || audioMode == .voiceAndTone else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
 
         ensureAudioSession()
         if interrupt && synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
+        pendingStartCallback = onDidStart
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = activeVoice()
         utterance.rate = 0.47
@@ -128,6 +140,24 @@ final class CoachVoiceSynthesizer: NSObject {
         utterance.postUtteranceDelay = 0.05
         utterance.volume = 1.0
         synthesizer.speak(utterance)
+        return true
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let cb = pendingStartCallback
+        pendingStartCallback = nil
+        if let cb {
+            DispatchQueue.main.async { cb(now) }
+        }
+    }
+
+    /// 真机延迟测试音（用于 3 人试点实测触球/触发到蓝牙耳机起播耗时）
+    func playLatencyTestBeep() -> Double {
+        ensureAudioSession()
+        let ts = CFAbsoluteTimeGetCurrent()
+        AudioServicesPlaySystemSound(1057)
+        return ts
     }
 
     func playGoodTone() {

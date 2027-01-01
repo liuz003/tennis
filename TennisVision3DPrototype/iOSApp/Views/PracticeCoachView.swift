@@ -14,6 +14,7 @@ struct PracticeCoachView: View {
 
     @State private var showHistorySheet = false
     @State private var showVoiceSheet = false
+    @State private var showExportSheet = false
 
     var body: some View {
         ZStack {
@@ -81,11 +82,17 @@ struct PracticeCoachView: View {
         .sheet(isPresented: $coach.showSetCompleteSheet) {
             setCompleteSheet
         }
+        .sheet(isPresented: $showExportSheet) {
+            ShareSheet(items: coach.lastExportURLs)
+        }
     }
 
     private func activateCoachBridge() {
         camera.handedness = coach.handedness
         camera.currentStroke = coach.technique.strokeType
+        coach.evidenceFrameProvider = { [weak camera] in
+            camera?.captureLatestEvidenceJPEG(maxWidth: 480)
+        }
         camera.onLivePoseFrame = { rec in
             Task { @MainActor in
                 coach.ingestLiveFrame(rec)
@@ -303,6 +310,27 @@ struct PracticeCoachView: View {
                         .background(tagColor.opacity(0.22), in: Capsule())
                         .foregroundStyle(tagColor)
                 }
+                Spacer()
+                Button {
+                    coach.setRating(for: fb.id, rating: .useful)
+                } label: {
+                    Text("👍 有用")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(fb.userRating == .useful ? Color.green : Color.white.opacity(0.14), in: Capsule())
+                        .foregroundStyle(fb.userRating == .useful ? .black : .white)
+                }
+                Button {
+                    coach.setRating(for: fb.id, rating: .notUseful)
+                } label: {
+                    Text("👎 无用")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(fb.userRating == .notUseful ? Color.red : Color.white.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.white)
+                }
             }
         }
         .padding(12)
@@ -438,13 +466,54 @@ struct PracticeCoachView: View {
     private var voiceSettingsSheet: some View {
         NavigationStack {
             Form {
-                Section("反馈模式") {
+                Section("反馈模式（试点默认静音，先录后复盘）") {
                     Picker("模式", selection: $coach.audioMode) {
                         ForEach(CoachAudioMode.allCases) { m in
                             Text(m.title).tag(m)
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    Toggle("试点安全模式（R1 静默 + 超时转回合后复盘）", isOn: $coach.pilotSafeMode)
+                        .font(.subheadline)
+
+                    Button {
+                        coach.triggerLatencyTestBeep()
+                    } label: {
+                        Label("播放耳机起播延迟测试音", systemImage: "waveform.path.ecg")
+                            .fontWeight(.semibold)
+                    }
+                    if !coach.lastLatencyBeepNotice.isEmpty {
+                        Text(coach.lastLatencyBeepNotice)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("个人参考基线（保留职业数据对照）") {
+                    if let pb = coach.personalBaseline {
+                        Toggle("启用个人正手基线 (由 \(pb.calibratedFromRepCount) 拍好球建立)", isOn: $coach.usePersonalBaseline)
+                            .font(.subheadline)
+                        Text(String(format: "个人 R2 阈：h≥%.2f · cross≥%.2f · dist≤%.2f · 屈膝≥%.0f°", pb.wristHeightMin, pb.crossMin, pb.finishDistMax, pb.kneeFlexMinDeg))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Text(pb.proReferenceNote)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("重置个人基线", role: .destructive) {
+                            coach.clearPersonalBaseline()
+                        }
+                    } else {
+                        Text("先请教练确认至少 3 拍高质量正手，再建立个人参考范围；未建立前默认保留职业/校准对照参考。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        _ = coach.calibratePersonalBaselineFromGoodReps(playerId: camera.playerId)
+                    } label: {
+                        Label("用本组达标正手建立/刷新个人基线", systemImage: "person.crop.circle.badge.checkmark")
+                            .fontWeight(.semibold)
+                    }
                 }
 
                 Section("中文语音音色（已自动按质量排序）") {
@@ -511,14 +580,24 @@ struct PracticeCoachView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    Section("试点观测与球员评价汇总") {
+                        Text(coach.speedLoadTrendText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        let rs = coach.userRatingStats
+                        let pctText = rs.rated > 0 ? String(format: "%.0f%%", Double(rs.useful) * 100.0 / Double(rs.rated)) : "--"
+                        Text("球员评价：有用 \(rs.useful)/\(rs.rated) (\(pctText)) · 未评价 \(rs.unrated) 拍")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(coach.reps.reversed()) { rep in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text("#\(rep.repIndex) [\(rep.technique.title)] \(rep.headline)")
                                     .font(.subheadline.bold())
                                     .foregroundStyle(rep.verdict == .good ? .green : (rep.verdict == .needsFix ? .orange : .gray))
                                 Spacer()
-                                Text(rep.verdict.rawValue)
+                                Text(rep.deliveryMode.rawValue)
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
@@ -528,16 +607,92 @@ struct PracticeCoachView: View {
                                 Text(rep.coachingCue)
                                     .font(.caption)
                             }
-                            Text(rep.metricTags.map { "\($0.label) \($0.value)" }.joined(separator: " · ") + String(format: " · 峰速 %.1f m/s", rep.peakWristSpeedMps))
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
+                            let delayStr = rep.spokenDelayMs.map { String(format: " · 实测起播 %.0fms", $0) } ?? ""
+                            Text(
+                                rep.metricTags.map { "\($0.label) \($0.value)" }.joined(separator: " · ")
+                                + String(format: " · 峰速 %.1f m/s · 评估 %.0fms%@", rep.peakWristSpeedMps, rep.evalElapsedMs, delayStr)
+                            )
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+
+                            if rep.contactEvidenceURL != nil || rep.followThroughEvidenceURL != nil {
+                                HStack(spacing: 8) {
+                                    if let cURL = rep.contactEvidenceURL, let img = UIImage(contentsOfFile: cURL.path) {
+                                        VStack(spacing: 2) {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 110, height: 146)
+                                                .clipped()
+                                                .cornerRadius(8)
+                                            Text("触球证据帧").font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if let fURL = rep.followThroughEvidenceURL, let img = UIImage(contentsOfFile: fURL.path) {
+                                        VStack(spacing: 2) {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 110, height: 146)
+                                                .clipped()
+                                                .cornerRadius(8)
+                                            Text("随挥证据帧").font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    coach.setRating(for: rep.id, rating: .useful)
+                                } label: {
+                                    Text("👍 有用")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(rep.userRating == .useful ? Color.green : Color.secondary.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(rep.userRating == .useful ? .black : .primary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    coach.setRating(for: rep.id, rating: .notUseful)
+                                } label: {
+                                    Text("👎 无用")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(rep.userRating == .notUseful ? Color.red : Color.secondary.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(rep.userRating == .notUseful ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+                                Text(rep.thresholdSource)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .padding(.vertical, 4)
                     }
                 }
             }
             .navigationTitle("本组挥拍记录 (\(coach.reps.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("导出 CSV") {
+                        let urls = coach.exportPracticeSessionCSV()
+                        if !urls.isEmpty {
+                            showHistorySheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                showExportSheet = true
+                            }
+                        }
+                    }
+                    .disabled(coach.reps.isEmpty)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("关闭") { showHistorySheet = false }
                 }

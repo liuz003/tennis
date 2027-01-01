@@ -132,6 +132,39 @@ struct MetricCheckTag: Identifiable {
     let passed: Bool?
 }
 
+enum CueDeliveryMode: String {
+    case silentLogOnly = "仅记录回放"
+    case spokenNow = "实时播报"
+    case deferredPostRally = "转回合后复盘"
+}
+
+enum RepUserRating: String, Codable {
+    case unrated = "unrated"
+    case useful = "useful"
+    case notUseful = "not_useful"
+
+    var label: String {
+        switch self {
+        case .unrated: return "未评价"
+        case .useful: return "有用"
+        case .notUseful: return "无用"
+        }
+    }
+}
+
+/// 个人高质量动作参考基线（保留职业/全局阈值对照，按持拍手与拍型独立记录）
+struct PersonalBaselineProfile: Codable, Equatable {
+    let playerId: String
+    let stroke: String
+    let handedness: String
+    let calibratedFromRepCount: Int
+    let wristHeightMin: Double
+    let crossMin: Double
+    let finishDistMax: Double
+    let kneeFlexMinDeg: Double
+    let proReferenceNote: String
+}
+
 struct PracticeRepRecord: Identifiable {
     let id = UUID()
     let repIndex: Int
@@ -148,8 +181,18 @@ struct PracticeRepRecord: Identifiable {
     let r2Cross: Double?
     let r2FinishDist: Double?
     let peakWristSpeedMps: Double
+    let r1RawState: String
     let r1State: String
+    let r2RawState: String
     let r2State: String
+    let deliveryMode: CueDeliveryMode
+    let spokenRule: String
+    let evalElapsedMs: Double
+    var spokenDelayMs: Double?
+    let thresholdSource: String
+    let contactEvidenceURL: URL?
+    let followThroughEvidenceURL: URL?
+    var userRating: RepUserRating = .unrated
 }
 
 /// v2.5 动作练习实时教练引擎：
@@ -166,9 +209,19 @@ final class PracticeCoachEngine: ObservableObject {
     @Published var sensitivity: SwingSensitivity = .indoorNormal
     /// 0 表示自由练习，不自动结束
     @Published var targetReps: Int = 10
-    @Published var audioMode: CoachAudioMode = .voiceAndTone {
+    /// 2027-01-01 试点前审核建议：暂缓默认开启实时语音，默认静音（仅保留证据与练后回放），需手动开启
+    @Published var audioMode: CoachAudioMode = .muted {
         didSet { voice.audioMode = audioMode }
     }
+    /// 试点安全模式（默认开启）：正手/双反 R1 晚击先静默仅后台记录；超时或快节奏对攻转回合后复盘
+    @Published var pilotSafeMode: Bool = true
+    /// 个人参考范围基线（先确认本人高质量动作再建立，保留职业数据对照）
+    @Published var personalBaseline: PersonalBaselineProfile? = nil
+    @Published var usePersonalBaseline: Bool = false
+    @Published var lastExportURLs: [URL] = []
+    @Published var lastLatencyBeepNotice: String = ""
+    /// 由 CameraSessionManager 注入，仅在触球锁定与随挥结束时各抓一帧证据图
+    var evidenceFrameProvider: (() -> Data?)? = nil
     @Published var selectedVoiceId: String = "" {
         didSet {
             voice.preferredVoiceIdentifier = selectedVoiceId.isEmpty ? nil : selectedVoiceId
@@ -229,6 +282,73 @@ final class PracticeCoachEngine: ObservableObject {
         return vals.reduce(0, +) / Double(vals.count)
     }
 
+    var userRatingStats: (rated: Int, useful: Int, unrated: Int) {
+        let useful = reps.filter { $0.userRating == .useful }.count
+        let notUseful = reps.filter { $0.userRating == .notUseful }.count
+        let rated = useful + notUseful
+        let unrated = reps.count - rated
+        return (rated, useful, unrated)
+    }
+
+    func setRating(for repId: UUID, rating: RepUserRating) {
+        if let idx = reps.firstIndex(where: { $0.id == repId }) {
+            reps[idx].userRating = (reps[idx].userRating == rating) ? .unrated : rating
+            if lastFeedback?.id == repId {
+                lastFeedback = reps[idx]
+            }
+        }
+    }
+
+    /// 用本组高质量达标正手拍建立个人参考基线（保留职业数据对照；至少 3 拍）
+    @discardableResult
+    func calibratePersonalBaselineFromGoodReps(playerId: String = "P01") -> Bool {
+        let goodForehands = reps.filter {
+            $0.technique == .forehand && ($0.verdict == .good || $0.userRating == .useful)
+        }
+        let hs = goodForehands.compactMap { $0.r2WristHeight }
+        let cs = goodForehands.compactMap { $0.r2Cross }
+        let ds = goodForehands.compactMap { $0.r2FinishDist }
+        let ks = goodForehands.compactMap { $0.kneeFlexDepthDeg }
+        guard hs.count >= 3, cs.count >= 3, ds.count >= 3 else { return false }
+
+        let hMin = max(-0.45, (TennisBiomechanicsEngine.percentile(hs, p: 0.15) ?? -0.26) - 0.05)
+        let cMin = max(-0.45, (TennisBiomechanicsEngine.percentile(cs, p: 0.15) ?? -0.20) - 0.05)
+        let dMax = min(1.25, (TennisBiomechanicsEngine.percentile(ds, p: 0.85) ?? 0.98) + 0.06)
+        let kMin = max(25.0, (TennisBiomechanicsEngine.percentile(ks, p: 0.15) ?? 38.0) - 4.0)
+
+        personalBaseline = PersonalBaselineProfile(
+            playerId: playerId,
+            stroke: "FH",
+            handedness: handedness.rawValue,
+            calibratedFromRepCount: goodForehands.count,
+            wristHeightMin: (hMin * 1000.0).rounded() / 1000.0,
+            crossMin: (cMin * 1000.0).rounded() / 1000.0,
+            finishDistMax: (dMax * 1000.0).rounded() / 1000.0,
+            kneeFlexMinDeg: (kMin * 10.0).rounded() / 10.0,
+            proReferenceNote: "Pro/Offline ref FH R2=(-0.19,-0.02,0.79); Vision cal=(-0.26,-0.20,0.98)"
+        )
+        usePersonalBaseline = true
+        return true
+    }
+
+    func clearPersonalBaseline() {
+        personalBaseline = nil
+        usePersonalBaseline = false
+    }
+
+    /// R5 负荷速度观测（前 20 拍建基线，之后比较最近 10 拍相对基线变化；仅展示趋势，不误报疲劳语音）
+    var speedLoadTrendText: String {
+        let sameTechSpeeds = reps.filter { $0.technique == technique }.map { $0.peakWristSpeedMps }
+        guard sameTechSpeeds.count >= 30 else {
+            return "R5 速度基线积累中 (\(sameTechSpeeds.count)/30 拍)"
+        }
+        let baseline = sameTechSpeeds.prefix(20).reduce(0, +) / 20.0
+        let recent = sameTechSpeeds.suffix(10).reduce(0, +) / 10.0
+        guard baseline > 1e-3 else { return "R5 速度基线异常" }
+        let deltaPct = (recent - baseline) / baseline * 100.0
+        return String(format: "R5 挥速变化 %+.1f%% (近10拍 %.1f vs 基线 %.1f m/s)", deltaPct, recent, baseline)
+    }
+
     // MARK: - Internals
     private enum DetectorPhase {
         case idle
@@ -253,6 +373,13 @@ final class PracticeCoachEngine: ObservableObject {
     private var peakStartTime: Double = 0.0
     private var waitUntilTime: Double = 0.0
     private var cooldownUntilTime: Double = 0.0
+    private var lastContactRelativeTime: Double? = nil
+    private var pendingContactEvidenceJPEG: Data? = nil
+    private var practiceEvidenceSessionId: String = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return "PracticeEvidence_\(f.string(from: Date()))"
+    }()
     private var positiveCueCursor: Int = 0
 
     private let bufferWindowSec: Double = 4.0
@@ -275,6 +402,69 @@ final class PracticeCoachEngine: ObservableObject {
     func auditionCurrentVoice() {
         voice.preferredVoiceIdentifier = selectedVoiceId.isEmpty ? nil : selectedVoiceId
         voice.speak("你好，我是你的网球动作教练，站进绿框就开始吧！", interrupt: true, forceVoice: true)
+    }
+
+    func triggerLatencyTestBeep() {
+        let ts = voice.playLatencyTestBeep()
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        lastLatencyBeepNotice = "已发测试音 @ \(formatter.string(from: Date())) (mono \(String(format: "%.3f", ts)))"
+    }
+
+    func exportPracticeSessionCSV() -> [URL] {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let sid = "PracticePilot_\(technique.rawValue)_\(formatter.string(from: Date()))"
+        let dir = SessionExporter.makeSessionDirectory(sessionId: sid)
+        let csvURL = dir.appendingPathComponent("\(sid)_summary.csv")
+
+        let header = [
+            "shot_id", "shot_index", "stroke", "bh_type", "handedness",
+            "knee_flex_depth_mean_deg", "elbow_at_contact_deg", "wrist_speed_peak_mps",
+            "r2_wrist_height_max_torso", "r2_cross_max_torso", "r2_wrist_finish_shoulder_dist_min_torso",
+            "r1_raw_state", "r1_provisional_state", "r2_raw_state", "r2_k2_provisional_state",
+            "delivery_mode", "spoken_rule", "eval_elapsed_ms", "spoken_delay_ms",
+            "user_rating", "threshold_source", "contact_evidence_file", "follow_through_evidence_file",
+            "verdict", "headline"
+        ].joined(separator: ",")
+
+        func fmt(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
+        let rows = reps.map { r in
+            [
+                String(format: "%@_S%02d", sid, r.repIndex),
+                String(r.repIndex),
+                r.stroke.strokeCode,
+                r.stroke.bhTypeCode,
+                handedness.rawValue,
+                fmt(r.kneeFlexDepthDeg),
+                fmt(r.elbowAtContactDeg),
+                String(format: "%.2f", r.peakWristSpeedMps),
+                fmt(r.r2WristHeight),
+                fmt(r.r2Cross),
+                fmt(r.r2FinishDist),
+                r.r1RawState,
+                r.r1State,
+                r.r2RawState,
+                r.r2State,
+                r.deliveryMode.rawValue,
+                r.spokenRule,
+                String(format: "%.1f", r.evalElapsedMs),
+                r.spokenDelayMs.map { String(format: "%.1f", $0) } ?? "",
+                r.userRating.rawValue,
+                r.thresholdSource,
+                r.contactEvidenceURL?.lastPathComponent ?? "",
+                r.followThroughEvidenceURL?.lastPathComponent ?? "",
+                r.verdict.rawValue,
+                r.headline
+            ].joined(separator: ",")
+        }
+        let body = ([header] + rows).joined(separator: "\n")
+        if let data = body.data(using: .utf8) {
+            try? data.write(to: csvURL, options: .atomic)
+            lastExportURLs = [csvURL]
+            return [csvURL]
+        }
+        return []
     }
 
     // MARK: - Lifecycle
@@ -333,6 +523,12 @@ final class PracticeCoachEngine: ObservableObject {
         aboveThresholdStreak = 0
         frameBuffer.removeAll(keepingCapacity: true)
         practiceStartTime = CFAbsoluteTimeGetCurrent()
+        lastContactRelativeTime = nil
+        pendingContactEvidenceJPEG = nil
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        practiceEvidenceSessionId = "PracticeEvidence_\(f.string(from: Date()))"
+        lastExportURLs = []
         localFrameIdx = 0
         liveWristSpeedMps = 0.0
         stateLabel = isActive ? "准备就绪，请挥\(technique.title)" : "点击开始练习"
@@ -415,12 +611,13 @@ final class PracticeCoachEngine: ObservableObject {
                 if disp >= effectiveMinDisplacement {
                     let postWait: Double = {
                         switch technique {
-                        case .backhand1H, .slice: return 1.15
+                        case .backhand1H, .slice: return 1.10
                         case .volley: return 0.70
-                        default: return 0.90
+                        default: return 0.85
                         }
                     }()
                     waitUntilTime = peakTime + postWait
+                    pendingContactEvidenceJPEG = evidenceFrameProvider?()
                     phase = .waitingFollowThrough
                     stateLabel = "分析随挥轨迹..."
                 } else {
@@ -593,7 +790,8 @@ final class PracticeCoachEngine: ObservableObject {
             stroke: stroke,
             handedness: handedness,
             halfWindowSec: 1.5,
-            r2PostWindowMaxSec: nil
+            r2PostWindowMaxSec: nil,
+            pilotSilentR1: pilotSafeMode
         ) else { return }
 
         let knee = summary.kneeFlexDepthMeanDeg
@@ -606,39 +804,54 @@ final class PracticeCoachEngine: ObservableObject {
         var headline = "动作达标"
         var cue = positiveCues[positiveCueCursor % positiveCues.count]
         var tags: [MetricCheckTag] = []
+        var r1RawEval = summary.r1RawState
         var r1Eval = "silent_missing"
+        var r2RawEval = summary.r2RawState
         var r2Eval = "silent_missing"
+        var candidateRule = "none"
+        var thresholdSource = "provisional_pro_ref"
 
         switch technique {
         case .forehand, .backhand2H, .backhand1H:
-            let r1Protected = (technique == .backhand1H)
+            let r1Protected = (technique == .backhand1H) || pilotSafeMode
             let r1Threshold = (technique == .forehand) ? 100.3 : 97.1
-            if !r1Protected, let el = robustElbow {
-                r1Eval = (el < r1Threshold) ? "trigger" : "no_trigger"
+            if let el = robustElbow {
+                r1RawEval = (el < r1Threshold) ? "trigger" : "no_trigger"
+                if !r1Protected {
+                    r1Eval = r1RawEval
+                }
             }
 
-            if useVisionCalibratedR2 && technique == .forehand {
-                if summary.r2K2ProvisionalState == "silent_missing" {
-                    r2Eval = "silent_missing"
-                } else {
-                    var trig = 0
-                    var miss = 0
-                    if let hv = h { if hv < -0.26 { trig += 1 } } else { miss += 1 }
-                    if let cv = c { if cv < -0.20 { trig += 1 } } else { miss += 1 }
-                    if let dv = d { if dv > 0.98 { trig += 1 } } else { miss += 1 }
-                    r2Eval = (trig >= 2) ? "trigger" : ((trig + miss >= 2) ? "silent_missing" : "no_trigger")
-                }
+            if usePersonalBaseline, let pb = personalBaseline, technique == .forehand, pb.handedness == handedness.rawValue {
+                thresholdSource = "personal_baseline_n\(pb.calibratedFromRepCount)"
+                var trig = 0
+                var miss = 0
+                if let hv = h { if hv < pb.wristHeightMin { trig += 1 } } else { miss += 1 }
+                if let cv = c { if cv < pb.crossMin { trig += 1 } } else { miss += 1 }
+                if let dv = d { if dv > pb.finishDistMax { trig += 1 } } else { miss += 1 }
+                r2RawEval = (trig >= 2) ? "trigger" : ((trig + miss >= 2) ? "silent_missing" : "no_trigger")
+                r2Eval = (summary.r2K2ProvisionalState == "silent_missing") ? "silent_missing" : r2RawEval
+            } else if useVisionCalibratedR2 && technique == .forehand {
+                thresholdSource = "vision_calibrated_pro_ref"
+                var trig = 0
+                var miss = 0
+                if let hv = h { if hv < -0.26 { trig += 1 } } else { miss += 1 }
+                if let cv = c { if cv < -0.20 { trig += 1 } } else { miss += 1 }
+                if let dv = d { if dv > 0.98 { trig += 1 } } else { miss += 1 }
+                r2RawEval = (trig >= 2) ? "trigger" : ((trig + miss >= 2) ? "silent_missing" : "no_trigger")
+                r2Eval = (summary.r2K2ProvisionalState == "silent_missing") ? "silent_missing" : r2RawEval
             } else {
                 r2Eval = summary.r2K2ProvisionalState
             }
 
-            let kneeOk = knee.map { $0 >= 38.0 }
+            let kneeTarget = (usePersonalBaseline && technique == .forehand) ? (personalBaseline?.kneeFlexMinDeg ?? 38.0) : 38.0
+            let kneeOk = knee.map { $0 >= kneeTarget }
             let elbowOk: Bool? = r1Protected ? nil : (r1Eval == "silent_missing" ? nil : (r1Eval == "no_trigger"))
             let r2Ok: Bool? = (r2Eval == "silent_missing") ? nil : (r2Eval == "no_trigger")
 
             tags = [
                 MetricCheckTag(label: "屈膝", value: knee.map { String(format: "%.0f°", $0) } ?? "--", passed: kneeOk),
-                MetricCheckTag(label: "肘角", value: robustElbow.map { String(format: "%.0f°", $0) } ?? "--", passed: elbowOk),
+                MetricCheckTag(label: r1Protected ? "肘角(静默)" : "肘角", value: robustElbow.map { String(format: "%.0f°", $0) } ?? "--", passed: elbowOk),
                 MetricCheckTag(label: "随挥", value: h.map { String(format: "%.2f", $0) } ?? "--", passed: r2Ok)
             ]
 
@@ -650,19 +863,19 @@ final class PracticeCoachEngine: ObservableObject {
                 if ok {
                     verdict = .good; headline = (knee ?? 0) >= 48 ? "屈膝很充分" : "屈膝达标"
                 } else {
-                    verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点，蓄好力"
+                    verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点，蓄好力"; candidateRule = "KNEE"
                 }
             case .elbowSpace:
                 guard let ok = elbowOk else {
                     verdict = .uncertain
-                    headline = r1Protected ? "单反保护态（不评肘角）" : "姿态遮挡，未计分"
+                    headline = (technique == .backhand1H) ? "单反保护态（不评肘角）" : (pilotSafeMode ? "试点阶段 R1 静默记录" : "姿态遮挡，未计分")
                     cue = ""
                     break
                 }
                 if ok {
                     verdict = .good; headline = "手臂空间充足"
                 } else {
-                    verdict = .needsFix; headline = "注意夹肘"; cue = "击球别夹肘，向外打开一点"
+                    verdict = .needsFix; headline = "注意夹肘"; cue = "击球别夹肘，向外打开一点"; candidateRule = "R1"
                 }
             case .followThrough:
                 guard let ok = r2Ok else {
@@ -673,18 +886,20 @@ final class PracticeCoachEngine: ObservableObject {
                 } else {
                     verdict = .needsFix; headline = "随挥不完整"
                     cue = ((h ?? 0) < -0.26) ? "随挥再拉高过肩" : "收拍跨过对侧肩"
+                    candidateRule = "R2"
                 }
             case .allAround:
                 let hasAny = (kneeOk != nil || elbowOk != nil || r2Ok != nil)
                 if !hasAny {
                     verdict = .uncertain; headline = "姿态遮挡，未计分"; cue = ""
                 } else if elbowOk == false {
-                    verdict = .needsFix; headline = "注意夹肘"; cue = "击球别夹肘，向外打开一点"
+                    verdict = .needsFix; headline = "注意夹肘"; cue = "击球别夹肘，向外打开一点"; candidateRule = "R1"
                 } else if r2Ok == false {
                     verdict = .needsFix; headline = "随挥不完整"
                     cue = ((h ?? 0) < -0.26) ? "随挥再拉高过肩" : "收拍跨过对侧肩"
+                    candidateRule = "R2"
                 } else if kneeOk == false {
-                    verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点，蓄好力"
+                    verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点，蓄好力"; candidateRule = "KNEE"
                 } else {
                     verdict = .good; headline = "\(technique.title)好球"
                 }
@@ -707,11 +922,11 @@ final class PracticeCoachEngine: ObservableObject {
             if heightOk == nil && extOk == nil {
                 verdict = .uncertain; headline = "姿态遮挡，未计分"; cue = ""
             } else if heightOk == false {
-                verdict = .needsFix; headline = "击球点偏低"; cue = "击球点再往上够高一点"
+                verdict = .needsFix; headline = "击球点偏低"; cue = "击球点再往上够高一点"; candidateRule = "R3_HEIGHT"
             } else if extOk == false {
-                verdict = .needsFix; headline = "手臂未伸直"; cue = "最高点手臂再伸直一点"
+                verdict = .needsFix; headline = "手臂未伸直"; cue = "最高点手臂再伸直一点"; candidateRule = "R3_EXT"
             } else if kneeOk == false {
-                verdict = .needsFix; headline = "蓄力屈膝偏浅"; cue = "发球前膝盖再蓄点力"
+                verdict = .needsFix; headline = "蓄力屈膝偏浅"; cue = "发球前膝盖再蓄点力"; candidateRule = "R3_KNEE"
             } else {
                 verdict = .good
                 headline = (technique == .serve) ? "发球舒展" : "高压干脆"
@@ -728,9 +943,9 @@ final class PracticeCoachEngine: ObservableObject {
             if kneeOk == nil && elOk == nil {
                 verdict = .uncertain; headline = "姿态遮挡，未计分"; cue = ""
             } else if kneeOk == false {
-                verdict = .needsFix; headline = "重心偏高"; cue = "网前重心再压低一点"
+                verdict = .needsFix; headline = "重心偏高"; cue = "网前重心再压低一点"; candidateRule = "VOLLEY_KNEE"
             } else if elOk == false {
-                verdict = .needsFix; headline = "肘部偏收"; cue = "肘部稳住，身前迎球"
+                verdict = .needsFix; headline = "肘部偏收"; cue = "肘部稳住，身前迎球"; candidateRule = "VOLLEY_ELBOW"
             } else {
                 verdict = .good; headline = "截击干净"; cue = "截击很干脆！"
             }
@@ -746,24 +961,61 @@ final class PracticeCoachEngine: ObservableObject {
             if dropOk == nil && kneeOk == nil {
                 verdict = .uncertain; headline = "姿态遮挡，未计分"; cue = ""
             } else if dropOk == false {
-                verdict = .needsFix; headline = "下切轨迹不足"; cue = "由高往低，再往前送一点"
+                verdict = .needsFix; headline = "下切轨迹不足"; cue = "由高往低，再往前送一点"; candidateRule = "SLICE_DROP"
             } else if kneeOk == false {
-                verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点"
+                verdict = .needsFix; headline = "屈膝偏浅"; cue = "膝盖再沉一点"; candidateRule = "SLICE_KNEE"
             } else {
                 verdict = .good; headline = "切削流畅"; cue = "切削轨迹很流畅！"
             }
         }
+
+        // 延迟预算与快节奏对攻门控（Audit §4：正手 0.85s 观察窗，超 1.0s 实时预算或快节奏对攻转回合后复盘）
+        let nowAbs = CFAbsoluteTimeGetCurrent()
+        let evalElapsedSec = max(0.0, (nowAbs - practiceStartTime) - contactTime)
+        let evalElapsedMs = (evalElapsedSec * 1000.0).rounded()
+        let liveBudgetSec: Double = (technique == .backhand1H || technique == .slice) ? 1.25 : 1.00
+        let interShotGap = lastContactRelativeTime.map { contactTime - $0 }
+        lastContactRelativeTime = contactTime
+        let isFastRally = (interShotGap != nil && interShotGap! < 1.80)
+        let exceedsLiveBudget = pilotSafeMode && (evalElapsedSec > liveBudgetSec || isFastRally)
+
+        var deliveryMode: CueDeliveryMode = .silentLogOnly
+        var spokenRule = "none"
 
         if verdict == .good {
             positiveCueCursor += 1
             goodCount += 1
             streak += 1
             if streak > bestStreak { bestStreak = streak }
-            voice.playGoodTone()
+            if !exceedsLiveBudget {
+                voice.playGoodTone()
+            }
         } else if verdict == .needsFix {
             streak = 0
-            voice.playFixTone()
+            if !exceedsLiveBudget {
+                voice.playFixTone()
+            }
         }
+
+        let validNowPre = validRepCount + (verdict != .uncertain ? 1 : 0)
+        let isSetDone = (targetReps > 0 && validNowPre >= targetReps)
+        let shouldAttemptSpeak = !isSetDone && verdict != .uncertain && !cue.isEmpty && audioMode == .voiceAndTone
+
+        if shouldAttemptSpeak {
+            if exceedsLiveBudget {
+                deliveryMode = .deferredPostRally
+                spokenRule = "deferred_post_rally"
+            } else {
+                deliveryMode = .spokenNow
+                spokenRule = (verdict == .needsFix) ? candidateRule : "POSITIVE"
+            }
+        }
+
+        // 保存双证据帧（触球帧 + 随挥帧）到本地目录供练后复盘回看
+        let followJPEG = evidenceFrameProvider?()
+        let contactJPEG = pendingContactEvidenceJPEG
+        pendingContactEvidenceJPEG = nil
+        let (contactURL, followURL) = saveEvidenceFrames(repIndex: nextRepNumber, contactJPEG: contactJPEG, followJPEG: followJPEG)
 
         let record = PracticeRepRecord(
             repIndex: nextRepNumber,
@@ -780,21 +1032,63 @@ final class PracticeCoachEngine: ObservableObject {
             r2Cross: c,
             r2FinishDist: d,
             peakWristSpeedMps: peakSpeed,
+            r1RawState: r1RawEval,
             r1State: r1Eval,
-            r2State: r2Eval
+            r2RawState: r2RawEval,
+            r2State: r2Eval,
+            deliveryMode: deliveryMode,
+            spokenRule: spokenRule,
+            evalElapsedMs: evalElapsedMs,
+            spokenDelayMs: nil,
+            thresholdSource: thresholdSource,
+            contactEvidenceURL: contactURL,
+            followThroughEvidenceURL: followURL,
+            userRating: .unrated
         )
+        let recordId = record.id
         reps.append(record)
         lastFeedback = record
 
-        let validNow = validRepCount
-        if targetReps > 0 && validNow >= targetReps {
+        let contactAbsTime = practiceStartTime + contactTime
+        if isSetDone {
             isActive = false
             phase = .idle
             stateLabel = "本组已完成"
             showSetCompleteSheet = true
             voice.speak("本组\(targetReps)拍完成，达标率百分之\(passRatePercent)")
-        } else if verdict != .uncertain && !cue.isEmpty {
-            voice.speak(cue)
+        } else if deliveryMode == .spokenNow {
+            voice.speak(cue) { [weak self] startedAbs in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let delayMs = max(0.0, (startedAbs - contactAbsTime) * 1000.0)
+                    if let idx = self.reps.firstIndex(where: { $0.id == recordId }) {
+                        self.reps[idx].spokenDelayMs = (delayMs * 10.0).rounded() / 10.0
+                        if self.lastFeedback?.id == recordId {
+                            self.lastFeedback = self.reps[idx]
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private func saveEvidenceFrames(repIndex: Int, contactJPEG: Data?, followJPEG: Data?) -> (URL?, URL?) {
+        guard contactJPEG != nil || followJPEG != nil else { return (nil, nil) }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("PracticeEvidence", isDirectory: true)
+            .appendingPathComponent(practiceEvidenceSessionId, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var cURL: URL? = nil
+        var fURL: URL? = nil
+        if let contactJPEG {
+            let u = dir.appendingPathComponent(String(format: "rep_%03d_contact.jpg", repIndex))
+            if (try? contactJPEG.write(to: u, options: .atomic)) != nil { cURL = u }
+        }
+        if let followJPEG {
+            let u = dir.appendingPathComponent(String(format: "rep_%03d_follow.jpg", repIndex))
+            if (try? followJPEG.write(to: u, options: .atomic)) != nil { fURL = u }
+        }
+        return (cURL, fURL)
     }
 }
