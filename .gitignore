@@ -6,3 +6,6 @@ Payload/
 *.xcuserdata/
 
 *.zip
+
+__pycache__/
+*.pyc
