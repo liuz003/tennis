@@ -231,6 +231,13 @@ struct SessionMetadata: Codable {
     /// v2.7：单列 Watch 同步缺失与高 RTT 丢弃计数，避免漏记失败
     let watchMissingCount: Int?
     let watchDroppedHighRttCount: Int?
+    /// v2.8：显式记录 App 版本、构建号、实际规则配置版本、静音/试点开关与 R4 独立授权状态
+    let appVersion: String?
+    let buildNumber: String?
+    let rulesConfigVersion: String?
+    let audioModeAtExport: String?
+    let pilotSafeModeEnabled: Bool?
+    let r4StudyOptIn: Bool?
 }
 
 struct SessionExportPayload: Codable {

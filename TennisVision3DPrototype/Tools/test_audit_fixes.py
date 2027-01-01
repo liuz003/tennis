@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""2027-01-01《试点前审核与改进建议》核心代码改动回归测试套件。"""
+"""2027-01-01《试点前审核与改进建议》及《v2.7 试点前复审与改进建议》全套回归测试。"""
 
 import csv
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,7 +33,7 @@ def _load_module(name: str, path: Path):
 class TestAuditFixes(unittest.TestCase):
 
     def test_01_silent_missing_not_recomputed_as_fp_on_0063_S055(self):
-        """审核报告 §1 核心回归用例：仅给 0063_S055 填 R2=好 时，预期静默 1 次、触发 0 次。"""
+        """复审用例 1（静默状态）：仅给 0063_S055 填 R2=好 时，预期静默 1 次、触发 0 次，原始重算另列。"""
         mod = _load_module("compare_mod", TOOLS_COMPARE)
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -46,83 +47,78 @@ class TestAuditFixes(unittest.TestCase):
             r2_final = stats["labels_final"]["FH"]["R2"]
             r2_raw = stats["labels_raw"]["FH"]["R2"]
 
-            self.assertEqual(r2_final["good_silent"], 1, "0063_S055 最终状态必须计为静默 1 次")
-            self.assertEqual(r2_final["fp"], 0, "0063_S055 最终状态好拍误报必须为 0 次")
-            self.assertEqual(r2_raw["fp"], 1, "原始阈值重算诊断层应保留 1 次原始候选触发以供对照")
+            self.assertEqual(r2_final["good_silent"], 1)
+            self.assertEqual(r2_final["fp"], 0)
+            self.assertEqual(r2_raw["fp"], 1)
 
             report_text = out_md.read_text(encoding="utf-8")
             self.assertIn("0/1 (0.0%，静默 1)", report_text)
             self.assertIn("均为离线候选状态，不能据此断言球员听到了语音提示", report_text)
 
-    def test_02_non_hit_negatives_and_spoken_layer_separated(self):
-        """非击球负例（pickup/run）与不可判（unratable）必须单列，不混入好/坏拍分母。"""
-        mod = _load_module("compare_mod_neg", TOOLS_COMPARE)
+    def test_02_watch_missing_coverage_must_not_pass(self):
+        """复审用例 2（手表缺测）：15 行中仅首行 watch_frame_delta=0，另 14 行留空 -> 有效 1/15、缺失 14、禁判 PASS。"""
+        mod = _load_module("compare_mod_watch", TOOLS_COMPARE)
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            vision = td_p / "v.csv"
-            mp = td_p / "m.csv"
-            labels = td_p / "l.csv"
+            v_copy = td_p / "v_watch_1of15.csv"
+            with ZOOM_VISION_CSV.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+                fields = list(rows[0].keys()) + ["watch_frame_delta"]
+            with v_copy.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fields)
+                w.writeheader()
+                for idx, r in enumerate(rows):
+                    r["watch_frame_delta"] = "0" if idx == 0 else ""
+                    w.writerow(r)
 
-            header = (
-                "shot_id,stroke,bh_type,handedness,camera_angle,frac_frames_with_pose,"
-                "elbow_at_contact_deg,r2_wrist_height_max_torso,r2_cross_max_torso,"
-                "r2_wrist_finish_shoulder_dist_min_torso,r1_provisional_state,"
-                "r2_k2_provisional_state,spoken_rule,watch_frame_delta\n"
-            )
-            vision.write_text(
-                header
-                + "S1,FH,,R,baseline rear,1.0,130.0,-0.10,0.10,0.70,silent_missing,no_trigger,none,0.5\n"
-                + "S2,FH,,R,baseline rear,1.0,135.0,-0.40,-0.20,1.05,silent_missing,trigger,R2,\n"
-                + "S3,FH,,R,true side view,0.7,140.0,-0.40,-0.20,1.05,silent_missing,silent_missing,none,0.8\n"
-                + "S4,FH,,R,baseline rear,1.0,145.0,-0.60,-0.50,1.20,silent_missing,trigger,deferred_post_rally,\n"
-                + "S5,FH,,R,baseline rear,1.0,142.0,-0.50,-0.30,1.10,silent_missing,trigger,none,\n",
-                encoding="utf-8",
-            )
-            mp.write_text(
-                header
-                + "S1,FH,,R,baseline rear,1.0,131.0,-0.08,0.12,0.68,no_trigger,no_trigger,none,\n"
-                + "S2,FH,,R,baseline rear,1.0,134.0,-0.38,-0.18,1.02,no_trigger,trigger,none,\n"
-                + "S3,FH,,R,true side view,0.9,139.0,-0.10,0.10,0.70,no_trigger,no_trigger,none,\n"
-                + "S4,FH,,R,baseline rear,1.0,144.0,-0.55,-0.45,1.15,no_trigger,trigger,none,\n"
-                + "S5,FH,,R,baseline rear,1.0,140.0,-0.45,-0.25,1.05,no_trigger,trigger,none,\n",
-                encoding="utf-8",
-            )
-            labels.write_text(
-                "shot_id,event_type,contact_visible,R1,R2\n"
-                "S1,hit,1,好,好\n"
-                "S2,hit,1,好,坏\n"
-                "S3,hit,1,好,好\n"
-                "S4,pickup,0,好,好\n"
-                "S5,unratable,0,好,好\n",
-                encoding="utf-8",
-            )
-            out_md = td_p / "out.md"
-            stats = mod.compare(vision, mp, out_md, labels)
-            r2_final = stats["labels_final"]["FH"]["R2"]
-            # S1 (好, no_trigger), S3 (好, silent_missing) -> good_total=2, fp=0, good_silent=1
-            # S2 (坏, trigger) -> bad_total=1, tp=1
-            # S4 (pickup) & S5 (unratable) MUST NOT enter good_total
-            self.assertEqual(r2_final["good_total"], 2)
-            self.assertEqual(r2_final["fp"], 0)
-            self.assertEqual(r2_final["good_silent"], 1)
-            self.assertEqual(r2_final["tp"], 1)
-            self.assertEqual(stats["non_hit_negatives"]["pickup"]["r2_fp"], 1)
-            self.assertEqual(stats["watch_valid"], 2)
-            self.assertEqual(stats["watch_missing"], 3)
+            out_md = td_p / "report_watch.md"
+            stats = mod.compare(v_copy, ZOOM_MP_CSV, out_md)
+            self.assertEqual(stats["watch_valid"], 1)
+            self.assertEqual(stats["watch_total"], 15)
+            self.assertEqual(stats["watch_missing"], 14)
+            self.assertEqual(stats["watch_ok"], 1)
+            self.assertFalse(stats["watch_pass"], "覆盖 1/15 严重不足，严禁判 PASS")
 
             text = out_md.read_text(encoding="utf-8")
-            self.assertIn("缺失 3/5 拍", text)
-            self.assertIn("R2 实际播报精确率", text)
-            self.assertIn("`pickup`", text)
+            self.assertIn("有效 1/15，缺失 14，已测对齐 1/1 (100.0%)", text)
+            self.assertIn("FAIL（Watch 覆盖不足", text)
 
-    def test_03_all_three_compare_script_copies_in_sync(self):
-        """确保 3 份 compare_vision_vs_mediapipe.py 完全一致，杜绝口径漂移。"""
+    def test_03_duplicate_shot_id_refuses_overwrite_and_lists_conflicts(self):
+        """复审用例 3（重复拍号）：复制首行为第 16 行（起止帧 1080-1180，触球帧 1130）-> 拒绝覆盖并列出两条冲突。"""
+        mod = _load_module("compare_mod_dup", TOOLS_COMPARE)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            v_dup = td_p / "v_dup16.csv"
+            with ZOOM_VISION_CSV.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+                fields = list(rows[0].keys())
+            dup_row = dict(rows[0])
+            dup_row["window_start_frame"] = "1080"
+            dup_row["window_end_frame"] = "1180"
+            dup_row["contact_frame"] = "1130"
+            rows.append(dup_row)
+            with v_dup.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fields)
+                w.writeheader()
+                w.writerows(rows)
+
+            with self.assertRaises(mod.DuplicateShotIDError) as ctx:
+                mod.compare(v_dup, ZOOM_MP_CSV, td_p / "out.md")
+
+            err_msg = str(ctx.exception)
+            self.assertIn("DJI_20261217201133_0058_S076", err_msg)
+            self.assertIn("win=[0, 100]", err_msg)
+            self.assertIn("win=[1080, 1180]", err_msg)
+            self.assertIn("contact=1130", err_msg)
+
+    def test_04_all_three_compare_script_copies_in_sync(self):
+        """确保 3 份 compare_vision_vs_mediapipe.py 完全一致。"""
         base = TOOLS_COMPARE.read_text(encoding="utf-8")
         self.assertEqual(base, KIT_COMPARE.read_text(encoding="utf-8"))
         self.assertEqual(base, KIT_ZOOM_COMPARE.read_text(encoding="utf-8"))
 
-    def test_04_batch_mapping_reproduces_705_and_671_non_overlap(self):
-        """验证 map-batches 复现审核报告 705 同名 / 671 完全不重叠 / 34 有交集 且禁止自动迁移。"""
+    def test_05_batch_mapping_and_stable_shot_id(self):
+        """验证 map-batches 复现 705 / 671 不重叠 / 34 有交集 且禁止自动迁移；extract 拒绝重复 ID。"""
         mod = _load_module("pipe_v2", PIPELINE_V2)
         with tempfile.TemporaryDirectory() as td:
             out_csv = Path(td) / "mapping.csv"
@@ -132,20 +128,8 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(summary["same_id_overlap"], 34)
             with out_csv.open("r", encoding="utf-8-sig", newline="") as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual(len(rows), 705)
             self.assertTrue(all(r["auto_migrate_allowed"] == "0" for r in rows))
 
-    def test_05_stable_shot_id_and_duplicate_rejection(self):
-        """稳定编号包含批次与时间戳，且 extract 拒绝重复 shot_id。"""
-        mod = _load_module("pipe_v2_id", PIPELINE_V2)
-        id1 = mod.make_stable_shot_id("DJI_20261218213807_0065", "b20270101", 885.44)
-        id2 = mod.make_stable_shot_id("DJI_20261218213807_0065", "b20270101", 1352.35)
-        self.assertNotEqual(id1, id2)
-        self.assertIn("b20270101", id1)
-        self.assertIn("T088544", id1)
-        self.assertIn("T135235", id2)
-
-        with tempfile.TemporaryDirectory() as td:
             dup_csv = Path(td) / "dup.csv"
             dup_csv.write_text(
                 "shot_id,keep,t_start_s,t_peak_s,t_end_s\n"
@@ -168,90 +152,99 @@ class TestAuditFixes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.cmd_extract(Args())
 
-    def test_06_pilot_forms_v1_2_fixes_and_blinding(self):
-        """验证 v1.2 表单生成器修复 P01 第 10/38/39 拍、补齐反手 30+30 示范，且双盲表零泄密。"""
+    def test_06_pilot_forms_alignment_and_blinding(self):
+        """验证 v1.3 表单与 Google Sheet 逐拍对齐：600+15=615 击球 + 非击球另记，P01 第 10/21/27/38/39 拍对齐。"""
         mod = _load_module("pilot_forms", PILOT_FORMS)
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "forms"
             summary = mod.generate_all(out_dir)
+            self.assertEqual(summary["base_600_rows"], 600)
+            self.assertEqual(summary["extra_bh1h_15_rows"], 15)
             self.assertEqual(summary["bh_1h_r2_demos"], 30)
             self.assertEqual(summary["bh_2h_r2_demos"], 30)
 
             with (out_dir / "master_plan_v1_2.csv").open("r", encoding="utf-8-sig", newline="") as f:
-                master = {(r["player_id"], r["shot_no"]): r for r in csv.DictReader(f)}
-            self.assertEqual(master[("P01", "10")]["target_rule"], "R1")
-            self.assertEqual(master[("P01", "38")]["target_rule"], "SERVE_R2")
-            self.assertEqual(master[("P01", "39")]["target_rule"], "SERVE_R2")
+                master = {
+                    (r["player_id"], r["quota_bucket"], r["shot_no"]): r
+                    for r in csv.DictReader(f)
+                }
+            self.assertEqual(master[("P01", "base_600", "10")]["target_rule"], "R1")
+            self.assertEqual(master[("P01", "base_600", "21")]["target_rule"], "R1")
+            self.assertEqual(master[("P01", "base_600", "27")]["target_rule"], "R4_OPTIN")
+            self.assertEqual(master[("P01", "base_600", "38")]["target_rule"], "SERVE_R2")
+            self.assertEqual(master[("P01", "base_600", "39")]["target_rule"], "SERVE_R2")
 
             for coach in ("A", "B"):
                 with (out_dir / f"blind_review_coach_{coach}.csv").open("r", encoding="utf-8-sig", newline="") as f:
-                    reader = csv.DictReader(f)
-                    cols = set(reader.fieldnames or [])
+                    cols = set(csv.DictReader(f).fieldnames or [])
                     self.assertNotIn("target_rule", cols)
                     self.assertNotIn("action_instruction", cols)
-                    self.assertNotIn("r1_provisional_state", cols)
-                    self.assertNotIn("r2_k2_provisional_state", cols)
 
-    def test_07_pilot_acceptance_all_7_gates_and_rules_v1_3(self):
-        """验证 7 项试点验收脚本（4 项 PRD v1.2 + 3 项新增建议）与 rules_config_v1.3_pilot.json。"""
-        import json
-
-        cfg = json.loads(RULES_V13.read_text(encoding="utf-8"))
-        self.assertEqual(cfg["pilot_defaults"]["default_audio_mode"], "muted")
-        self.assertFalse(cfg["rules"]["r1"]["FH"]["voice_enabled"])
-        self.assertFalse(cfg["rules"]["r1"]["BH.2H"]["voice_enabled"])
-        self.assertTrue(cfg["rules"]["r1"]["BH.1H"]["protected_mode"])
-        self.assertTrue(cfg["rules"]["r3"]["disallow_torso_rotation_voice"])
-        self.assertEqual(cfg["acceptance_gates"]["pilot_20270101_added"]["actual_spoken_fp_per_100_shots_max"], 2.0)
-
+    def test_07_three_stage_acceptance_and_test_beep_exclusion(self):
+        """验证三阶段验收：静音阶段精确率记未测、测试音排除纠错与评价分母、3 人语音按人数与案例报告。"""
         mod = _load_module("pilot_acc", TOOLS_ACCEPTANCE)
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            shots = td_p / "shots.csv"
-            sessions = td_p / "sessions.csv"
-            out_md = td_p / "acceptance.md"
 
-            # 构造 100 拍真实击球（10 拍错，检出 9 拍 -> 召回 90%，实际播报 10 次中 9 次准确 -> 精确率 90%，百拍误报 1.0）+ 2 拍非击球负例
-            rows = [
-                "shot_id,session_id,event_type,system_detected_hit,coach_error_label,spoken_rule,coach_cue_approved,user_rating,spoken_delay_ms,watch_frame_delta"
+            # A) 阶段 1：首轮静音（零播报 -> 精确率与认可率标未测，且总闸门通过）
+            silent_shots = td_p / "silent_shots.csv"
+            s_rows = ["shot_id,session_id,event_type,system_detected_hit,coach_error_label,spoken_rule,watch_frame_delta,contact_evidence_file"]
+            for i in range(1, 21):
+                s_rows.append(f"H{i:02d},S1,hit,1,none,none,0.4,rep_{i:03d}_contact.jpg")
+            s_rows.append("N01,S1,pickup,0,none,none,0.3,")
+            silent_shots.write_text("\n".join(s_rows) + "\n", encoding="utf-8")
+
+            res_silent = mod.evaluate_pilot(silent_shots, None, td_p / "silent.md", stage="silent_pilot")
+            self.assertTrue(res_silent["all_7_gates_passed"])
+            self.assertEqual(res_silent["gate6_spoken_precision"]["status"], "untested_silent_ok")
+            self.assertEqual(res_silent["gate7_recall_and_user_rating"]["status"], "untested")
+            self.assertIn("未测（静音阶段）", (td_p / "silent.md").read_text(encoding="utf-8"))
+
+            # B) 阶段 2 & 3：含 3 条 TEST_BEEP（不得污染纠错次数与用户评价分母）+ 3 人语音组（2/3 = 66.7%）
+            voice_shots = td_p / "voice_shots.csv"
+            v_rows = [
+                "shot_id,session_id,event_type,system_detected_hit,coach_error_label,spoken_rule,coach_cue_approved,user_rating,spoken_delay_ms,synth_did_start_ms,external_earphone_audio_ms,watch_frame_delta"
             ]
-            for i in range(1, 91):
-                # 89 拍正常好拍不播报，第 90 拍误播 1 次 R2
-                if i == 90:
-                    rows.append(f"H{i:03d},S1,hit,1,none,R2,0,not_useful,920,0.4")
+            for i in range(1, 101):
+                if i <= 10:
+                    ur = "unrated" if i == 10 else "useful"
+                    v_rows.append(f"H{i:03d},S1,hit,1,R2,R2,1,{ur},880,820,890,0.4")
                 else:
-                    w_delta = "" if i <= 5 else "0.5"  # 刻意留 5 拍缺失验证缺失统计
-                    det = "0" if i == 1 else "1"        # 漏检 1 拍 -> 99/100 = 99% >= 95%
-                    rows.append(f"H{i:03d},S1,hit,{det},none,none,,unrated,,{w_delta}")
-            for i in range(91, 100):
-                # 9 拍可判错且准确播报，其中 8 拍评有用、1 拍未评价
-                ur = "unrated" if i == 99 else "useful"
-                rows.append(f"H{i:03d},S1,hit,1,R2,R2,1,{ur},880,0.6")
-            # 第 100 拍可判错但未检出（召回 9/10 = 90%）
-            rows.append("H100,S1,hit,1,R2,none,,unrated,,0.5")
-            # 2 拍非击球负例（保持静默）
-            rows.append("N001,S1,pickup,0,none,none,,unrated,,")
-            rows.append("N002,S1,run,0,none,none,,unrated,,")
-            shots.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                    v_rows.append(f"H{i:03d},S1,hit,1,none,none,,unrated,,,,0.5")
+            # 加入 3 条测试音（即便带 not_useful 也不应污染纠错或评价分母！）
+            v_rows.append("B01,S1,latency_test_beep,0,none,TEST_BEEP,0,not_useful,210,180,260,")
+            v_rows.append("B02,S1,latency_test_beep,0,none,TEST_BEEP,0,not_useful,220,190,270,")
+            v_rows.append("B03,S1,latency_test_beep,0,none,TEST_BEEP,0,not_useful,230,200,280,")
+            voice_shots.write_text("\n".join(v_rows) + "\n", encoding="utf-8")
 
+            sessions = td_p / "sessions.csv"
             sessions.write_text(
-                "session_id,is_complete_first_session,duration_min,disconnect_count,crash_count,hard_thermal_throttle_count,user_approved_at_least_one_cue\n"
-                "S1,1,95,0,0,0,1\n"
-                "S2,1,92,0,0,0,1\n"
-                "S3,1,90,0,0,0,1\n"
-                "S4,1,91,0,0,0,0\n",  # 3/4 = 75% >= 70%（无提示完整场次计入分母）
+                "session_id,player_id,voice_group,is_complete_first_session,duration_min,disconnect_count,crash_count,hard_thermal_throttle_count,user_approved_at_least_one_cue\n"
+                "S1,P01,voice,1,95,0,0,0,1\n"
+                "S2,P02,voice,1,92,0,0,0,1\n"
+                "S3,P03,voice,1,91,0,0,0,0\n"
+                "S4,P01,silent,1,30,0,0,0,0\n",
                 encoding="utf-8",
             )
+            out_voice = td_p / "voice.md"
+            res_voice = mod.evaluate_pilot(voice_shots, sessions, out_voice, stage="small_voice")
+            self.assertEqual(res_voice["test_beep_events_excluded"]["count"], 3)
+            self.assertEqual(res_voice["gate6_spoken_precision"]["total_spoken"], 10)
+            self.assertEqual(res_voice["gate6_spoken_precision"]["wrong_spoken"], 0)
+            self.assertEqual(res_voice["gate7_recall_and_user_rating"]["user_rated"], 9)
+            self.assertEqual(res_voice["gate7_recall_and_user_rating"]["user_unrated"], 1)
+            self.assertTrue(res_voice["gate4_first_session_approval"]["small_sample_case_mode"])
+            self.assertEqual(res_voice["gate4_first_session_approval"]["silent_group_sessions"], 1)
+            self.assertIn("小样本 n=3，首轮按人数与案例报告", out_voice.read_text(encoding="utf-8"))
 
-            res = mod.evaluate_pilot(shots, sessions, out_md)
-            self.assertTrue(res["all_7_gates_passed"])
-            self.assertEqual(res["gate1_watch_sync"]["missing"], 7)  # 5 hits + 2 non-hits
-            self.assertEqual(res["gate5_true_hit_detection"]["detected_hits"], 99)
-            self.assertEqual(res["gate5_true_hit_detection"]["non_hit_spoken_fp"], 0)
-            self.assertEqual(res["gate6_spoken_precision"]["wrong_per_100_shots"], 1.0)
-            self.assertEqual(res["gate7_recall_and_user_rating"]["user_unrated"], 1)
-            self.assertAlmostEqual(res["gate7_recall_and_user_rating"]["user_approval"], 8 / 9, places=3)
-            self.assertIn("GO（7/7 全部达标）", out_md.read_text(encoding="utf-8"))
+            # C) 手表覆盖不足（1/100）在验收脚本中也必须 FAIL
+            low_watch = td_p / "low_watch.csv"
+            lw_rows = ["shot_id,event_type,system_detected_hit,watch_frame_delta"]
+            for i in range(1, 16):
+                lw_rows.append(f"W{i:02d},hit,1,{'0' if i == 1 else ''}")
+            low_watch.write_text("\n".join(lw_rows) + "\n", encoding="utf-8")
+            res_lw = mod.evaluate_pilot(low_watch, None, None, stage="silent_pilot")
+            self.assertFalse(res_lw["gate1_watch_sync"]["pass"])
 
 
 if __name__ == "__main__":

@@ -193,6 +193,7 @@ struct PracticeRepRecord: Identifiable {
     let contactEvidenceURL: URL?
     let followThroughEvidenceURL: URL?
     var userRating: RepUserRating = .unrated
+    var eventType: String = "hit"
 }
 
 /// v2.5 动作练习实时教练引擎：
@@ -215,6 +216,8 @@ final class PracticeCoachEngine: ObservableObject {
     }
     /// 试点安全模式（默认开启）：正手/双反 R1 晚击先静默仅后台记录；超时或快节奏对攻转回合后复盘
     @Published var pilotSafeMode: Bool = true
+    /// R4 提前抬头头部姿态研究独立授权开关（默认关闭，未在同意书勾选同意时绝不采集）
+    @Published var r4StudyOptIn: Bool = false
     /// 个人参考范围基线（先确认本人高质量动作再建立，保留职业数据对照）
     @Published var personalBaseline: PersonalBaselineProfile? = nil
     @Published var usePersonalBaseline: Bool = false
@@ -261,7 +264,7 @@ final class PracticeCoachEngine: ObservableObject {
     }
 
     var validRepCount: Int {
-        reps.filter { $0.verdict != .uncertain }.count
+        reps.filter { $0.eventType != "latency_test_beep" && $0.verdict != .uncertain }.count
     }
 
     var passRatePercent: Int {
@@ -283,10 +286,11 @@ final class PracticeCoachEngine: ObservableObject {
     }
 
     var userRatingStats: (rated: Int, useful: Int, unrated: Int) {
-        let useful = reps.filter { $0.userRating == .useful }.count
-        let notUseful = reps.filter { $0.userRating == .notUseful }.count
+        let nonBeep = reps.filter { $0.eventType != "latency_test_beep" }
+        let useful = nonBeep.filter { $0.userRating == .useful }.count
+        let notUseful = nonBeep.filter { $0.userRating == .notUseful }.count
         let rated = useful + notUseful
-        let unrated = reps.count - rated
+        let unrated = nonBeep.count - rated
         return (rated, useful, unrated)
     }
 
@@ -409,6 +413,37 @@ final class PracticeCoachEngine: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         lastLatencyBeepNotice = "已发测试音 @ \(formatter.string(from: Date())) (mono \(String(format: "%.3f", ts)))"
+        // 单列记录受控测试音事件（自动排除在纠错次数与用户评价分母外）
+        let beepRecord = PracticeRepRecord(
+            repIndex: reps.count + 1,
+            timestamp: Date(),
+            technique: technique,
+            stroke: technique.strokeType,
+            verdict: .uncertain,
+            headline: "受控延迟测试音",
+            coachingCue: "",
+            metricTags: [],
+            kneeFlexDepthDeg: nil,
+            elbowAtContactDeg: nil,
+            r2WristHeight: nil,
+            r2Cross: nil,
+            r2FinishDist: nil,
+            peakWristSpeedMps: 0.0,
+            r1RawState: "silent_missing",
+            r1State: "silent_missing",
+            r2RawState: "silent_missing",
+            r2State: "silent_missing",
+            deliveryMode: .silentLogOnly,
+            spokenRule: "TEST_BEEP",
+            evalElapsedMs: 0.0,
+            spokenDelayMs: 0.0,
+            thresholdSource: "controlled_beep_test",
+            contactEvidenceURL: nil,
+            followThroughEvidenceURL: nil,
+            userRating: .unrated,
+            eventType: "latency_test_beep"
+        )
+        reps.append(beepRecord)
     }
 
     func exportPracticeSessionCSV() -> [URL] {
@@ -417,22 +452,34 @@ final class PracticeCoachEngine: ObservableObject {
         let sid = "PracticePilot_\(technique.rawValue)_\(formatter.string(from: Date()))"
         let dir = SessionExporter.makeSessionDirectory(sessionId: sid)
         let csvURL = dir.appendingPathComponent("\(sid)_summary.csv")
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8"
+        let buildNo = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28"
 
         let header = [
-            "shot_id", "shot_index", "stroke", "bh_type", "handedness",
+            "shot_id", "shot_index", "app_version", "build_number", "rules_config_version",
+            "audio_mode", "pilot_safe_mode", "r4_study_optin", "event_type",
+            "stroke", "bh_type", "handedness",
             "knee_flex_depth_mean_deg", "elbow_at_contact_deg", "wrist_speed_peak_mps",
             "r2_wrist_height_max_torso", "r2_cross_max_torso", "r2_wrist_finish_shoulder_dist_min_torso",
             "r1_raw_state", "r1_provisional_state", "r2_raw_state", "r2_k2_provisional_state",
-            "delivery_mode", "spoken_rule", "eval_elapsed_ms", "spoken_delay_ms",
+            "delivery_mode", "spoken_rule", "eval_elapsed_ms", "synth_did_start_ms", "spoken_delay_ms",
             "user_rating", "threshold_source", "contact_evidence_file", "follow_through_evidence_file",
             "verdict", "headline"
         ].joined(separator: ",")
 
         func fmt(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
         let rows = reps.map { r in
-            [
+            let delayText = r.spokenDelayMs.map { String(format: "%.1f", $0) } ?? ""
+            return [
                 String(format: "%@_S%02d", sid, r.repIndex),
                 String(r.repIndex),
+                appVer,
+                buildNo,
+                "1.3.0-pilot",
+                audioMode.rawValue,
+                pilotSafeMode ? "true" : "false",
+                r4StudyOptIn ? "true" : "false",
+                r.eventType,
                 r.stroke.strokeCode,
                 r.stroke.bhTypeCode,
                 handedness.rawValue,
@@ -449,7 +496,8 @@ final class PracticeCoachEngine: ObservableObject {
                 r.deliveryMode.rawValue,
                 r.spokenRule,
                 String(format: "%.1f", r.evalElapsedMs),
-                r.spokenDelayMs.map { String(format: "%.1f", $0) } ?? "",
+                delayText,
+                delayText,
                 r.userRating.rawValue,
                 r.thresholdSource,
                 r.contactEvidenceURL?.lastPathComponent ?? "",

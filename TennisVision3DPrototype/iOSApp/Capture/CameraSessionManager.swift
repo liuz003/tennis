@@ -577,11 +577,17 @@ final class CameraSessionManager: NSObject, ObservableObject {
                     videoFilename: videoURL?.lastPathComponent ?? "",
                     watchClockOffsetSec: watchClockOffsetSec,
                     watchMissingCount: watchMissingCount,
-                    watchDroppedHighRttCount: droppedHighRtt
+                    watchDroppedHighRttCount: droppedHighRtt,
+                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8",
+                    buildNumber: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28",
+                    rulesConfigVersion: "1.3.0-pilot",
+                    audioModeAtExport: "muted",
+                    pilotSafeModeEnabled: true,
+                    r4StudyOptIn: false
                 )
 
                 let payload = SessionExportPayload(
-                    schemaVersion: "vision3d-live-v2.7",
+                    schemaVersion: "vision3d-live-v2.8",
                     metadata: metadata,
                     impacts: effectiveImpacts,
                     shots: shots,

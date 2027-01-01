@@ -14,8 +14,8 @@ targets:
       path: TennisVision3DPrototype/Info.plist
       properties:
         CFBundleDisplayName: TennisVision3D
-        CFBundleShortVersionString: "2.7"
-        CFBundleVersion: "27"
+        CFBundleShortVersionString: "2.8"
+        CFBundleVersion: "28"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIFileSharingEnabled: true
@@ -38,5 +38,5 @@ targets:
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: NO
-        MARKETING_VERSION: "2.7"
-        CURRENT_PROJECT_VERSION: "27"
+        MARKETING_VERSION: "2.8"
+        CURRENT_PROJECT_VERSION: "28"

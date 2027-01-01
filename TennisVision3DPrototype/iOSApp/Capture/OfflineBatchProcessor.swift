@@ -328,11 +328,17 @@ final class OfflineBatchProcessor: ObservableObject {
                 videoFilename: "offline_batch_\(itemsToRun.count)_clips",
                 watchClockOffsetSec: nil,
                 watchMissingCount: allShots.count,
-                watchDroppedHighRttCount: 0
+                watchDroppedHighRttCount: 0,
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8",
+                buildNumber: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28",
+                rulesConfigVersion: "1.3.0-pilot",
+                audioModeAtExport: "muted",
+                pilotSafeModeEnabled: true,
+                r4StudyOptIn: false
             )
 
             let payload = SessionExportPayload(
-                schemaVersion: "vision3d-offline-v2.7",
+                schemaVersion: "vision3d-offline-v2.8",
                 metadata: metadata,
                 impacts: allImpacts,
                 shots: allShots,

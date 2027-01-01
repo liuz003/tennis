@@ -477,6 +477,9 @@ struct PracticeCoachView: View {
                     Toggle("试点安全模式（R1 静默 + 超时转回合后复盘）", isOn: $coach.pilotSafeMode)
                         .font(.subheadline)
 
+                    Toggle("R4 提前抬头研究（须同意书独立勾选授权）", isOn: $coach.r4StudyOptIn)
+                        .font(.subheadline)
+
                     Button {
                         coach.triggerLatencyTestBeep()
                     } label: {

@@ -61,9 +61,47 @@ NON_HIT_TYPES = {"pickup", "run", "air_swing"}
 VALID_STATES = {"trigger", "no_trigger", "silent_missing"}
 
 
-def read_csv_by_id(path: Path) -> Dict[str, Dict[str, str]]:
+class DuplicateShotIDError(ValueError):
+    """CSV 中存在重复 shot_id，拒绝静默覆盖并列出全部冲突记录。"""
+
+    def __init__(self, path: Path, conflicts: Dict[str, List[Dict[str, str]]]):
+        self.path = path
+        self.conflicts = conflicts
+        lines = [f"检测到重复 shot_id（拒绝静默覆盖）：{path}"]
+        for sid, recs in sorted(conflicts.items()):
+            lines.append(f"  - shot_id={sid} 出现 {len(recs)} 次：")
+            for rec in recs:
+                lines.append(
+                    f"    行 {rec.get('_csv_line', '?')}: "
+                    f"source={rec.get('source_video', '')} "
+                    f"win=[{rec.get('window_start_frame', '')}, {rec.get('window_end_frame', '')}] "
+                    f"contact={rec.get('contact_frame', '')} "
+                    f"batch={rec.get('extract_batch_id', '')}"
+                )
+        super().__init__("\n".join(lines))
+
+
+def read_csv_by_id(path: Path, allow_duplicates: bool = False) -> Dict[str, Dict[str, str]]:
+    rows_by_id: Dict[str, Dict[str, str]] = {}
+    conflicts: Dict[str, List[Dict[str, str]]] = {}
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        return {row["shot_id"].strip(): row for row in csv.DictReader(f) if row.get("shot_id")}
+        for line_no, row in enumerate(csv.DictReader(f), start=2):
+            sid = (row.get("shot_id") or "").strip()
+            if not sid:
+                continue
+            rec = dict(row)
+            rec["_csv_line"] = str(line_no)
+            if sid in rows_by_id:
+                if sid not in conflicts:
+                    conflicts[sid] = [rows_by_id[sid]]
+                conflicts[sid].append(rec)
+                if allow_duplicates:
+                    rows_by_id[sid] = rec
+            else:
+                rows_by_id[sid] = rec
+    if conflicts and not allow_duplicates:
+        raise DuplicateShotIDError(path, conflicts)
+    return rows_by_id
 
 
 def to_float(row: Dict[str, str], key: str) -> Optional[float]:
@@ -372,22 +410,35 @@ def compare(
     r2_ag_str = f"{r2_agree_3s}/{r2_total_3s} ({100*r2_agree_3s/r2_total_3s:.1f}%)" if r2_total_3s else "N/A"
     r2_ag_verdict = "PASS" if (r2_total_3s and r2_agree_3s / r2_total_3s >= 0.85) else ("待补样本" if not r2_total_3s else "FAIL (<85%)")
 
-    # Watch 冲击帧同步误差：除达标率外单列缺失数，防止漏记失败
+    # Watch 冲击帧同步误差：同时报告有效数、缺失数、已测对齐率；覆盖率 < 90% 严禁判 PASS
+    total_v = len(v_rows)
     has_watch_col = any("watch_frame_delta" in row for row in v_rows.values())
     watch_deltas = [abs(d) for sid in v_rows if (d := to_float(v_rows[sid], "watch_frame_delta")) is not None]
-    watch_missing = len(v_rows) - len(watch_deltas)
+    watch_missing = total_v - len(watch_deltas)
+    watch_coverage = (len(watch_deltas) / total_v) if total_v > 0 else 0.0
+    watch_ok = sum(1 for d in watch_deltas if d <= 1.0)
+    watch_aligned_pct = (100.0 * watch_ok / len(watch_deltas)) if watch_deltas else None
+    watch_pass = (
+        len(watch_deltas) > 0
+        and watch_coverage >= 0.90
+        and watch_aligned_pct is not None
+        and watch_aligned_pct >= 90.0
+    )
     if watch_deltas:
-        watch_ok = sum(1 for d in watch_deltas if d <= 1.0)
-        watch_pct = 100.0 * watch_ok / len(watch_deltas)
+        if watch_coverage < 0.90:
+            watch_verdict = f"FAIL（Watch 覆盖不足 {watch_coverage * 100:.1f}% < 90%，不可判通过）"
+        elif watch_aligned_pct is not None and watch_aligned_pct >= 90.0:
+            watch_verdict = "PASS"
+        else:
+            watch_verdict = "FAIL（已测对齐率 < 90%）"
         watch_line = (
-            f"- **Watch 冲击帧同步 (≤1 帧 @30fps，门槛 ≥ 90%)**："
-            f"{watch_ok}/{len(watch_deltas)} ({watch_pct:.1f}%)，缺失 {watch_missing}/{len(v_rows)} 拍 → "
-            f"**{'PASS' if watch_pct >= 90.0 else 'FAIL (<90%)'}**"
+            f"- **Watch 冲击帧同步 (≤1 帧 @30fps，门槛：覆盖 ≥ 90% 且已测对齐 ≥ 90%)**："
+            f"有效 {len(watch_deltas)}/{total_v}，缺失 {watch_missing}，已测对齐 {watch_ok}/{len(watch_deltas)} ({watch_aligned_pct:.1f}%) → **{watch_verdict}**"
         )
     elif has_watch_col:
-        watch_line = f"- **Watch 冲击帧同步 (≤1 帧 @30fps，门槛 ≥ 90%)**：有效 0/{len(v_rows)}，缺失 {watch_missing}/{len(v_rows)} 拍（存在 `watch_frame_delta` 列但全部缺失）"
+        watch_line = f"- **Watch 冲击帧同步 (≤1 帧 @30fps)**：有效 0/{total_v}，缺失 {watch_missing}，已测对齐 N/A → **未测/FAIL（全部缺失）**"
     else:
-        watch_line = f"- **Watch 冲击帧同步 (≤1 帧 @30fps，门槛 ≥ 90%)**：未提供 `watch_frame_delta` 列（缺失 {watch_missing}/{len(v_rows)}，单机离线导出可跳过）"
+        watch_line = f"- **Watch 冲击帧同步 (≤1 帧 @30fps)**：未提供 `watch_frame_delta` 列（有效 0/{total_v}，缺失 {watch_missing}，单机离线导出未测）"
 
     lines.extend([
         "",
@@ -405,7 +456,11 @@ def compare(
         "r1_silent_v": r1_silent_v,
         "r2_silent_v": r2_silent_v,
         "watch_valid": len(watch_deltas),
+        "watch_total": total_v,
         "watch_missing": watch_missing,
+        "watch_ok": watch_ok,
+        "watch_coverage": round(watch_coverage, 4),
+        "watch_pass": watch_pass,
         "labels_final": {},
         "labels_raw": {},
         "non_hit_negatives": {},
